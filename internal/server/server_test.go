@@ -63,6 +63,8 @@ type testEnvOpts struct {
 	MetricsToken      string
 	// ProVerifier 非 nil 模拟官方部署的收据验签闸(见 pro_receipt_test.go)。
 	ProVerifier *proentitlement.Verifier
+	// DirectFeatures 透传给 hub，hello_ack 能力位测试用。
+	DirectFeatures []string
 }
 
 func newTestEnvOpts(t *testing.T, o testEnvOpts) *testEnv {
@@ -73,7 +75,7 @@ func newTestEnvOpts(t *testing.T, o testEnvOpts) *testEnv {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	m := metrics.New()
-	hub := wss.New(wss.Config{Store: st, Metrics: m, Notifier: o.Notifier, Quota: o.Quota})
+	hub := wss.New(wss.Config{Store: st, Metrics: m, Notifier: o.Notifier, Quota: o.Quota, DirectFeatures: o.DirectFeatures})
 	srv, err := New(Config{
 		Store: st, Hub: hub, Metrics: m,
 		Bans: o.Bans, TrustedProxyCount: o.TrustedProxyCount, MetricsToken: o.MetricsToken,

@@ -642,3 +642,50 @@ func TestApprovalBodyPassesThroughHookPhrasedSummary(t *testing.T) {
 		t.Fatalf("异 agent 短语应走旧路径:\n got %q\nwant %q", got, want)
 	}
 }
+
+// TestP2PSignalValidate 钉住直连信令信封的校验边界：四个必填字段、Body
+// 上限、正时间戳。转发授权（方向/身份）在 wss 层，这里只管信封形态。
+func TestP2PSignalValidate(t *testing.T) {
+	valid := func() *P2PSignal {
+		return &P2PSignal{
+			V: Version, Kind: KindP2PSignal, MsgID: "m1",
+			DaemonID: "dd_x", DeviceID: "dv_x",
+			Body: `{"v":1,"phase":"offer"}`, TS: 1760770010,
+		}
+	}
+	if err := valid().Validate(); err != nil {
+		t.Fatalf("valid signal rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*P2PSignal){
+		"empty msg_id":   func(m *P2PSignal) { m.MsgID = "" },
+		"empty daemon":   func(m *P2PSignal) { m.DaemonID = "" },
+		"empty device":   func(m *P2PSignal) { m.DeviceID = "" },
+		"empty body":     func(m *P2PSignal) { m.Body = "" },
+		"oversize body":  func(m *P2PSignal) { m.Body = strings.Repeat("x", MaxP2PSignalBody+1) },
+		"zero ts":        func(m *P2PSignal) { m.TS = 0 },
+		"wrong version":  func(m *P2PSignal) { m.V = Version + 1 },
+	} {
+		m := valid()
+		mutate(m)
+		if err := m.Validate(); err == nil {
+			t.Fatalf("%s: expected rejection", name)
+		}
+	}
+
+	// 解码路径：向量 fixture 能过 Decode，且 Body 原样保留（relay 不解释）
+	data, err := os.ReadFile(filepath.Join("testdata", "vectors", "p2p_signal_app_to_daemon.json"))
+	if err != nil {
+		t.Fatalf("read vector: %v", err)
+	}
+	msg, err := Decode(data)
+	if err != nil {
+		t.Fatalf("decode vector: %v", err)
+	}
+	sig, ok := msg.(*P2PSignal)
+	if !ok {
+		t.Fatalf("decoded type %T, want *P2PSignal", msg)
+	}
+	if !strings.Contains(sig.Body, `"phase":"offer"`) {
+		t.Fatalf("body altered: %s", sig.Body)
+	}
+}

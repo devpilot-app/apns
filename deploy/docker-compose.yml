@@ -22,6 +22,10 @@ services:
       - ./secrets/apns.p8:/run/secrets/apns.p8:ro
     expose:
       - "8080"
+    # 自建 STUN responder（P2P 直连配套）：裸 UDP 直映射，不经 Caddy。
+    # 仅当 .env 设了 STUN_LISTEN/STUN_PUBLIC_ADDR 时 relay 才真正监听。
+    ports:
+      - "3478:3478/udp"
     read_only: true
     tmpfs:
       - /tmp

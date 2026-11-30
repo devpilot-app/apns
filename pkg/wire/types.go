@@ -28,6 +28,10 @@ const (
 	KindResyncResult Kind = "resync_result"
 	KindLAToken      Kind = "la_token"
 	KindLATokenAck   Kind = "la_token_ack"
+	// KindP2PSignal 是 P2P 直连的信令消息（offer/answer 候选交换）。relay
+	// 只做授权转发（app→自己的 daemon；daemon→已绑定的 device），不解释
+	// Body、不落盘——纯转发，打洞失败也不会有任何存量影响。
+	KindP2PSignal Kind = "p2p_signal"
 )
 
 // EventType 是收件箱五事件 + 会话结束/审批关闭扩展。
@@ -285,6 +289,11 @@ type HelloAck struct {
 	MsgID    string `json:"msg_id"`
 	RefMsgID string `json:"ref_msg_id"`
 	ServerTS int64  `json:"server_ts"`
+	// Features 是服务端能力位（加性字段，旧客户端忽略未知条目）。已知值：
+	//   "direct"             —— 支持 p2p_signal 转发（直连信令通道可用）
+	//   "stun=<host>:<port>" —— 自建 STUN responder 的公网地址
+	// 客户端按前缀匹配解析 stun 条目，其余未知条目原样忽略。
+	Features []string `json:"features,omitempty"`
 }
 
 // Ping / Pong 用于应用层心跳（WSS 控制帧之外的可观测心跳）。
@@ -348,6 +357,48 @@ type LATokenAck struct {
 	RefID  string    `json:"ref_msg_id"`
 	Status AckStatus `json:"status"`
 	TS     int64     `json:"ts"`
+}
+
+// MaxP2PSignalBody 是 p2p_signal Body 的长度上限。候选清单量级极小
+//（几十条 multiaddr 字符串），4 KiB 足够且天然限流。
+const MaxP2PSignalBody = 4 << 10
+
+// P2PSignal 是直连信令的传输信封。Body 是不透明 JSON 文本（hook 的
+// pkg/direct.Signal，两端各自解析），relay 永不读取。
+//
+// DeviceID 的语义按方向不同（授权在 relay 侧强制执行）：
+//   - app→daemon：DeviceID 由 relay 盖章为发送方设备 ID（客户端自报值被
+//     无条件覆盖，防止伪造他人设备身份）；
+//   - daemon→app：DeviceID 由 daemon 填目标设备 ID，relay 校验其确为该
+//     daemon 的已绑定设备，否则丢弃。
+type P2PSignal struct {
+	V        int    `json:"v"`
+	Kind     Kind   `json:"kind"`
+	MsgID    string `json:"msg_id"`
+	DaemonID string `json:"daemon_id"`
+	DeviceID string `json:"device_id"`
+	Body     string `json:"body"`
+	TS       int64  `json:"ts"`
+}
+
+// Validate 校验 p2p_signal 信封。
+func (m *P2PSignal) Validate() error {
+	if m.V != Version {
+		return fmt.Errorf("wire: unsupported protocol version %d (want %d)", m.V, Version)
+	}
+	if m.MsgID == "" || m.DaemonID == "" || m.DeviceID == "" {
+		return fmt.Errorf("wire: p2p_signal missing msg_id/daemon_id/device_id")
+	}
+	if m.Body == "" {
+		return fmt.Errorf("wire: p2p_signal body must not be empty")
+	}
+	if len(m.Body) > MaxP2PSignalBody {
+		return fmt.Errorf("wire: p2p_signal body too large (%d > %d)", len(m.Body), MaxP2PSignalBody)
+	}
+	if m.TS <= 0 {
+		return fmt.Errorf("wire: p2p_signal ts must be a positive unix timestamp")
+	}
+	return nil
 }
 
 // ---------- 校验 ----------

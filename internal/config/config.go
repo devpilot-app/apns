@@ -16,6 +16,14 @@ type Config struct {
 	PublicBaseURL string
 	LogLevel      string
 
+	// —— P2P 直连配套（Stage 2，全部可选，缺省关闭）——
+	// STUNListen 非空（如 ":3478"）时启动自建 STUN responder（仅 Binding）。
+	STUNListen string
+	// STUNPublicAddr 是 responder 的公网地址（如 "relay.devpilot.app:3478"），
+	// 经 hello_ack features（"stun=<addr>"）广播给直连两端。设置它而 STUNListen
+	// 为空时，隐式补 STUNListen=":3478"（绝大多数部署监听全部接口）。
+	STUNPublicAddr string
+
 	APNSKeyPath           string
 	APNSKeyID             string
 	APNSTeamID            string
@@ -92,6 +100,8 @@ func FromEnv() (*Config, error) {
 		DataDir:               env("DATA_DIR", "./data"),
 		PublicBaseURL:         strings.TrimRight(env("PUBLIC_BASE_URL", ""), "/"),
 		LogLevel:              env("LOG_LEVEL", "info"),
+		STUNListen:            env("STUN_LISTEN", ""),
+		STUNPublicAddr:        env("STUN_PUBLIC_ADDR", ""),
 		APNSKeyPath:           env("APNS_KEY_PATH", ""),
 		APNSKeyID:             env("APNS_KEY_ID", ""),
 		APNSTeamID:            env("APNS_TEAM_ID", ""),
@@ -185,6 +195,10 @@ func FromEnv() (*Config, error) {
 	}
 	if c.DataDir == "" {
 		return nil, fmt.Errorf("config: DATA_DIR must not be empty")
+	}
+	// STUN 公网地址隐式启用 responder（广播了地址却不监听等于谎报能力位）
+	if c.STUNPublicAddr != "" && c.STUNListen == "" {
+		c.STUNListen = ":3478"
 	}
 	return c, nil
 }

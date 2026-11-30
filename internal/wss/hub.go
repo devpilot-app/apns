@@ -25,6 +25,11 @@ const (
 	pingInterval = 30 * time.Second
 	outBuffer    = 128
 	resyncLimit  = 200
+	// p2pSignalRate/p2pSignalWindow 是每连接直连信令的令牌桶参数。
+	// 一次正常配对交互只有 2-4 条信令，20 条/10s 对滥用足够紧、对正常使用
+	// 毫无感知（既定参数见方案 Stage 2）。
+	p2pSignalRate   = 20
+	p2pSignalWindow = 10 * time.Second
 )
 
 // Notifier 负责把事件推给 APNs（P4 注入；测试时可为 nil）。
@@ -48,6 +53,10 @@ type Config struct {
 	// Quota 为空表示不限流(自部署单用户场景可关)。
 	Quota *quota.Engine
 	Now   func() time.Time
+	// DirectFeatures 是 hello_ack 里广播给两端的服务端能力位（加性字段）。
+	// main 装配为 ["direct"] + ["stun=<公网地址>"]（STUN responder 已启用时）；
+	// nil/空 = 不广播（客户端视为「本 relay 不支持直连」）。
+	DirectFeatures []string
 }
 
 // Hub 维护在线连接并驱动事件/决策路由。
@@ -126,6 +135,9 @@ type Conn struct {
 	DaemonID string
 	Tier     store.Tier // daemon 连接缓存档位(App 连接为空,事件只来自 daemon)
 
+	// signalLimiter 是 p2p_signal 的每连接令牌桶（直连信令专用限流）。
+	signalLimiter *connLimiter
+
 	ws   *websocket.Conn
 	out  chan []byte
 	done chan struct{}
@@ -136,7 +148,8 @@ type Conn struct {
 func (h *Hub) Serve(parent context.Context, ws *websocket.Conn, role wire.Role, id, daemonID string, tier store.Tier) {
 	c := &Conn{
 		Role: role, ID: id, DaemonID: daemonID, Tier: tier,
-		ws: ws, out: make(chan []byte, outBuffer), done: make(chan struct{}),
+		signalLimiter: newConnLimiter(p2pSignalRate, p2pSignalWindow),
+		ws:            ws, out: make(chan []byte, outBuffer), done: make(chan struct{}),
 	}
 	h.register(c)
 	defer h.unregister(c)
@@ -199,6 +212,7 @@ func (h *Hub) handshake(ctx context.Context, c *Conn) bool {
 	if err := c.Send(wire.HelloAck{
 		V: wire.Version, Kind: wire.KindHelloAck, MsgID: id.New(),
 		RefMsgID: hello.MsgID, ServerTS: h.now().Unix(),
+		Features: h.cfg.DirectFeatures,
 	}); err != nil {
 		return false
 	}
@@ -314,6 +328,8 @@ func (h *Hub) dispatch(ctx context.Context, c *Conn, msg any) {
 		}
 	case *wire.LAToken:
 		h.onLAToken(c, m)
+	case *wire.P2PSignal:
+		h.onP2PSignal(c, m)
 	case *wire.Ping:
 		_ = c.Send(wire.Pong{V: wire.Version, Kind: wire.KindPong, RefTime: m.TS, TS: h.now().Unix()})
 	case *wire.Pong:

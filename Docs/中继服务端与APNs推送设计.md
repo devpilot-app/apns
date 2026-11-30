@@ -302,3 +302,27 @@ App 被 push-to-start 唤醒时收件箱里还没有这张卡。`payload` 增量
 
 契约向量:`pkg/wire/testdata/cloud_approval_state.json`(Go 与 iOS
 `TestsApp/Fixtures/Wire/` 同一份文件,各解码一遍)。
+
+## 17. P2P 直连信令:p2p_signal(2026-12-01,Stage 2)
+
+背景:ASC 5.4 整改后内嵌 Tailscale 退役,外网连自家 Mac 需要 P2P 打洞替代
+(方案见 DevPilot 仓 `~/.claude/plans/apple-acs-5-4-…` 与尖刺台账
+`spike-direct/README.md`,真机矩阵 GO)。relay 在其中只当**介绍人**:
+转发信令 + 提供 STUN 探测,**永不承载终端流量**(官网既有承诺不变)。
+
+信令通道:`p2p_signal` kind,Body 是不透明 JSON(hook `pkg/direct.Signal`,
+两端各自解析),relay 永不读取。转发授权矩阵:
+- app→daemon:`daemon_id` 必须等于连接自己的 daemon;`device_id` 由 relay
+  **无条件盖章**为发送方设备(客户端自报值不可信);
+- daemon→app:`device_id` 必须是该 daemon 的已绑定设备,否则丢弃。
+纯转发:不落盘、不进 inbox/pending;对端离线直接丢弃,重试由发起方负责
+(手机侧重试窗 / hook 常驻)。每连接令牌桶 20 条/10s。
+
+能力位:`hello_ack.features`(加性字段,旧客户端忽略未知条目)——
+`["direct", "stun=<公网地址>"]`。STUN responder(`internal/stun`,仅
+Binding Request/Success)由 `STUN_LISTEN` 启用、`STUN_PUBLIC_ADDR` 广播;
+二者都缺省关闭。deploy:compose 映射 3478/udp,安全组放行同端口。
+
+降级矩阵:旧 relay(不认识 kind)= log-and-continue,信令静默丢弃;
+旧 hook/hello_ack 无 `direct` = App 不启用直连。**不存在部分兼容状态**:
+信令通了就整链可用,不通就如实报不可达。

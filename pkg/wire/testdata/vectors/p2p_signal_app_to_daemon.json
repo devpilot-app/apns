@@ -1,0 +1,9 @@
+{
+  "v": 1,
+  "kind": "p2p_signal",
+  "msg_id": "0192f0c4-0000-7000-8000-000000000031",
+  "daemon_id": "dd_0192f0c4demo",
+  "device_id": "dv_0192f0c4demo",
+  "body": "{\"v\":1,\"phase\":\"offer\",\"peer_id\":\"12D3KooWDemoPeerIDPlaceholder00000000000000000000000000\",\"addrs\":[\"/ip4/112.86.92.155/udp/6339/quic-v1\",\"/ip6/2408:843c:4940:6838:8577:4393:212d:f2c1/udp/51513/quic-v1\"],\"ts\":1760770010}",
+  "ts": 1760770010
+}

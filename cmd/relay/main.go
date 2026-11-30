@@ -28,6 +28,7 @@ import (
 	"github.com/devpilot-app/apns/internal/metrics"
 	"github.com/devpilot-app/apns/internal/proentitlement"
 	"github.com/devpilot-app/apns/internal/quota"
+	"github.com/devpilot-app/apns/internal/stun"
 	"github.com/devpilot-app/apns/internal/ratelimit"
 	"github.com/devpilot-app/apns/internal/server"
 	"github.com/devpilot-app/apns/internal/store"
@@ -184,13 +185,21 @@ func runServe(args []string) int {
 		logger.Warn("APNs not configured; approvals delivered over WSS only (app may miss notifications while in background)")
 	}
 
+	// P2P 直连能力位：relay 支持信令转发即广播 "direct"；自建 STUN responder
+	// 启用时追加其公网地址（客户端按 "stun=" 前缀解析）。
+	directFeatures := []string{"direct"}
+	if cfg.STUNPublicAddr != "" {
+		directFeatures = append(directFeatures, "stun="+cfg.STUNPublicAddr)
+	}
+
 	hub := wss.New(wss.Config{
-		Store:    st,
-		Logger:   logger,
-		Metrics:  m,
-		Notifier: notifier,
-		Quota:    eng,
-		Now:      now,
+		Store:          st,
+		Logger:         logger,
+		Metrics:        m,
+		Notifier:       notifier,
+		Quota:          eng,
+		Now:            now,
+		DirectFeatures: directFeatures,
 	})
 	// 防滥用:fail2ban 式封禁(BAN_ENABLED=false 或阈值为 0 关闭)+ 配对限流。
 	var bans *ratelimit.BanManager
@@ -279,6 +288,23 @@ func runServe(args []string) int {
 				}
 			}
 		}()
+	}
+
+	// 自建 STUN responder（P2P 直连配套）：直连双方从各自 QUIC 共用 socket
+	// 探测公网映射。缺省关闭；STUN_PUBLIC_ADDR 设置时隐式启用（config 层）。
+	if cfg.STUNListen != "" {
+		responder, err := stun.Listen(cfg.STUNListen, logger)
+		if err != nil {
+			logger.Warn("STUN responder failed to start (direct candidates degrade)", "listen", cfg.STUNListen, "err", err)
+		} else {
+			logger.Info("STUN responder started", "listen", cfg.STUNListen, "public", cfg.STUNPublicAddr)
+			go func() {
+				if err := responder.Run(ctx); err != nil {
+					logger.Warn("STUN responder stopped", "err", err)
+				}
+			}()
+			defer func() { _ = responder.Close() }()
+		}
 	}
 
 	errCh := make(chan error, 1)

@@ -10,7 +10,8 @@ connection, and scaling out requires a shared routing layer first.
 1. An EC2 instance (t4g.small to start), an allocated Elastic IP, and a domain
    A record pointing at that IP.
 2. Security group allowing only `22/tcp` (restricted to your IP), `80/tcp`,
-   `443/tcp`, `443/udp`.
+   `443/tcp`, `443/udp`, and `3478/udp` (self-hosted STUN responder for the
+   P2P direct-connection feature; only bound when `STUN_PUBLIC_ADDR` is set).
 3. Install Docker and the compose plugin, and verify clock sync:
 
    ```bash
@@ -228,4 +229,5 @@ Logs are structured JSON (docker json-file driver, rotation capped).
 | APNs 403 `ExpiredProviderToken` | Server clock drift; check chrony |
 | APNs 403 `BadCertificateEnvironment` | sandbox token sent to production |
 | Pairing code invalid | Expired after 15 minutes or already used; run `pair` again |
+| Direct connection fails on every network | `STUN_PUBLIC_ADDR` set but `3478/udp` not reachable (security group / firewall); check `docker logs devpilot-relay` for the STUN responder line |
 | 417/429 | Same topic sent too fast; the relay backs off built-in — if persistent, scale up or throttle |

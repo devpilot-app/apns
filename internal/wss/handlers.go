@@ -435,3 +435,70 @@ func (h *Hub) ack(c *Conn, ref, eventID, approvalID string, status wire.AckStatu
 		h.log.Debug("failed to send ack", "id", c.ID, "err", err)
 	}
 }
+
+// onP2PSignal 转发直连信令（Stage 2，P2P 直连方案）。纯转发：Body 不解析、
+// 不落盘，对端离线直接丢弃——信令层的重试由发起方负责。
+//
+// 授权矩阵（在既有连接鉴权之上）：
+//   - app→daemon：DaemonID 必须等于连接自己的 daemon；DeviceID 无条件覆盖为
+//     连接身份（客户端自报值不可信，防止伪造他人设备）；
+//   - daemon→app：DaemonID 必须等于连接自己的 daemon（恒真，daemon 连接的
+//     DaemonID 就是它）；DeviceID 必须是该 daemon 的已绑定设备，否则丢弃。
+//
+// 每连接令牌桶限流（p2pSignalRate/Window），超限静默丢弃并打 Warn。
+func (h *Hub) onP2PSignal(c *Conn, m *wire.P2PSignal) {
+	if c.signalLimiter != nil && !c.signalLimiter.allow(h.now()) {
+		h.log.Warn("p2p_signal rate limited", "role", c.Role, "id", c.ID)
+		return
+	}
+	if m.DaemonID != c.DaemonID {
+		// 信令只允许在「自己的 daemon ↔ 自己的绑定设备」之间走，跨 daemon
+		// 一律丢弃（与 onEvent/onDecision 的既有校验同级）。
+		h.log.Warn("p2p_signal daemon mismatch", "role", c.Role, "id", c.ID,
+			"conn_daemon", c.DaemonID, "msg_daemon", m.DaemonID)
+		return
+	}
+	switch c.Role {
+	case wire.RoleApp:
+		m.DeviceID = c.ID // 无条件盖章：发送方设备身份以连接为准
+		h.mu.RLock()
+		daemon := h.daemons[m.DaemonID]
+		h.mu.RUnlock()
+		if daemon == nil {
+			// daemon 离线：信令不可存储（设计如此），手机侧重试窗会重发。
+			h.log.Info("p2p_signal dropped; daemon offline", "daemon_id", m.DaemonID)
+			return
+		}
+		if err := daemon.Send(*m); err != nil {
+			h.log.Warn("failed to forward p2p_signal to daemon", "daemon_id", m.DaemonID, "err", err)
+		}
+	case wire.RoleDaemon:
+		devices, err := h.cfg.Store.DevicesForDaemon(m.DaemonID)
+		if err != nil {
+			h.log.Error("failed to read devices for p2p_signal", "daemon_id", m.DaemonID, "err", err)
+			return
+		}
+		bound := false
+		for _, d := range devices {
+			if d.ID == m.DeviceID {
+				bound = true
+				break
+			}
+		}
+		if !bound {
+			h.log.Warn("p2p_signal to unbound device dropped", "daemon_id", m.DaemonID, "device_id", m.DeviceID)
+			return
+		}
+		h.mu.RLock()
+		app := h.apps[m.DeviceID]
+		h.mu.RUnlock()
+		if app == nil {
+			// 设备离线：丢弃（手机重开 App 会重新发起 offer）。
+			h.log.Info("p2p_signal dropped; device offline", "device_id", m.DeviceID)
+			return
+		}
+		if err := app.Send(*m); err != nil {
+			h.log.Warn("failed to forward p2p_signal to device", "device_id", m.DeviceID, "err", err)
+		}
+	}
+}

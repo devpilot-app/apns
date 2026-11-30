@@ -105,6 +105,15 @@ func Decode(data []byte) (any, error) {
 			return nil, err
 		}
 		return &m, nil
+	case KindP2PSignal:
+		var m P2PSignal
+		if err := json.Unmarshal(data, &m); err != nil {
+			return nil, err
+		}
+		if err := m.Validate(); err != nil {
+			return nil, err
+		}
+		return &m, nil
 	default:
 		return nil, fmt.Errorf("wire: unknown message kind %q", head.Kind)
 	}
