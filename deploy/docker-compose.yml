@@ -53,7 +53,8 @@ services:
     ports:
       - "80:80"
       - "443:443"
-      - "443:443/udp"
+      # 443/udp 已让给 relay 的 STUN responder（Caddy HTTP/3 停用，
+      # Caddyfile 的 servers 块同步 protocols h1 h2）
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy-data:/data

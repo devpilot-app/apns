@@ -1,4 +1,11 @@
 # 由 docker compose 注入；DOMAIN 必须与 DNS A 记录一致。
+{
+	# HTTP/3 停用：443/udp 已让给 relay 的 STUN responder（P2P 直连配套）
+	servers {
+		protocols h1 h2
+	}
+}
+
 {$DOMAIN} {
 	encode zstd gzip
 
