@@ -24,7 +24,10 @@ services:
       - "8080"
     # 自建 STUN responder（P2P 直连配套）：裸 UDP 直映射，不经 Caddy。
     # 仅当 .env 设了 STUN_LISTEN/STUN_PUBLIC_ADDR 时 relay 才真正监听。
+    # 端口选 443/udp：安全组未放行 3478，443/udp 已放行（Caddy 让出 HTTP/3，
+    # 本产品 WSS/REST 走 TCP 不受影响；443/udp 跑 STUN 也是过防火墙的常规手法）
     ports:
+      - "443:443/udp"
       - "3478:3478/udp"
     read_only: true
     tmpfs:
