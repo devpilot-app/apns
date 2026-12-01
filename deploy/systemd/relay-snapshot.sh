@@ -4,13 +4,13 @@
 # 在 relay 运行时不可用);清理用 alpine 容器删卷内第 8 个以前的快照。
 set -euo pipefail
 
-cd /home/ec2-user/DevPilot-APNS/deploy
+cd /home/ubuntu/apns/deploy
 set -a; . ./.env; set +a
 
 curl -fsS -m 60 -X POST \
   -H "Authorization: Bearer ${METRICS_TOKEN:?METRICS_TOKEN missing in .env}" \
-  https://relay.devpilot.app/admin/snapshot >> /home/ec2-user/snapshot-cron.log 2>&1
+  https://relay.devpilot.app/admin/snapshot >> /home/ubuntu/snapshot-cron.log 2>&1
 
 docker run --rm -v deploy_relay-data:/data alpine:3.20 \
   sh -c 'cd /data/snapshots && ls -1t | tail -n +8 | xargs -r rm --' \
-  >> /home/ec2-user/snapshot-cron.log 2>&1
+  >> /home/ubuntu/snapshot-cron.log 2>&1

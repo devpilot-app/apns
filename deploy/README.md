@@ -25,8 +25,8 @@ connection, and scaling out requires a shared routing layer first.
 ## 2. Configuration
 
 ```bash
-git clone https://github.com/devpilot-app/apns.git
-cd apns/deploy
+git clone https://github.com/devpilot-app/apns.git ~/apns
+cd ~/apns/deploy
 cp .env.example .env && chmod 600 .env
 mkdir -p secrets && chmod 700 secrets
 # Copy the downloaded AuthKey_XXXX.p8 to secrets/apns.p8
@@ -173,7 +173,7 @@ official deployment uses the systemd timer in `deploy/systemd/` (Ubuntu
 24.04 has no crontab; `Persistent=true` catches missed runs). Install:
 
 ```bash
-sudo install -D -m 755 deploy/systemd/relay-snapshot.sh /home/ec2-user/bin/relay-snapshot.sh
+sudo install -D -m 755 deploy/systemd/relay-snapshot.sh /home/ubuntu/bin/relay-snapshot.sh
 sudo install -m 644 deploy/systemd/relay-snapshot.{service,timer} /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now relay-snapshot.timer
 ```
@@ -181,7 +181,7 @@ sudo systemctl daemon-reload && sudo systemctl enable --now relay-snapshot.timer
 Equivalent cron template:
 
 ```cron
-0 3 * * * cd /home/ec2-user/DevPilot-APNS/deploy && set -a && . ./.env && set +a && curl -fsS -m 60 -X POST -H "Authorization: Bearer $METRICS_TOKEN" https://YOUR_DOMAIN/admin/snapshot >> snapshot-cron.log 2>&1
+0 3 * * * cd /home/ubuntu/apns/deploy && set -a && . ./.env && set +a && curl -fsS -m 60 -X POST -H "Authorization: Bearer $METRICS_TOKEN" https://YOUR_DOMAIN/admin/snapshot >> snapshot-cron.log 2>&1
 30 3 * * * docker run --rm -v deploy_relay-data:/data alpine:3.20 sh -c 'cd /data/snapshots && ls -1t | tail -n +8 | xargs -r rm --' >> snapshot-cron.log 2>&1
 ```
 
