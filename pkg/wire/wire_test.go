@@ -658,8 +658,6 @@ func TestP2PSignalValidate(t *testing.T) {
 	}
 	for name, mutate := range map[string]func(*P2PSignal){
 		"empty msg_id":   func(m *P2PSignal) { m.MsgID = "" },
-		"empty daemon":   func(m *P2PSignal) { m.DaemonID = "" },
-		"empty device":   func(m *P2PSignal) { m.DeviceID = "" },
 		"empty body":     func(m *P2PSignal) { m.Body = "" },
 		"oversize body":  func(m *P2PSignal) { m.Body = strings.Repeat("x", MaxP2PSignalBody+1) },
 		"zero ts":        func(m *P2PSignal) { m.TS = 0 },

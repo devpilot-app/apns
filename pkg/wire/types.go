@@ -381,13 +381,15 @@ type P2PSignal struct {
 	TS       int64  `json:"ts"`
 }
 
-// Validate 校验 p2p_signal 信封。
+// Validate 校验 p2p_signal 信封。device_id 允许为空：app→daemon 方向由
+// relay 在转发时盖章为连接身份（盖章发生在校验之后，wss 层的 onP2PSignal）；
+// daemon→app 方向的非空校验由 wss 层的绑定设备检查承担。
 func (m *P2PSignal) Validate() error {
 	if m.V != Version {
 		return fmt.Errorf("wire: unsupported protocol version %d (want %d)", m.V, Version)
 	}
-	if m.MsgID == "" || m.DaemonID == "" || m.DeviceID == "" {
-		return fmt.Errorf("wire: p2p_signal missing msg_id/daemon_id/device_id")
+	if m.MsgID == "" || m.DaemonID == "" {
+		return fmt.Errorf("wire: p2p_signal missing msg_id/daemon_id")
 	}
 	if m.Body == "" {
 		return fmt.Errorf("wire: p2p_signal body must not be empty")
