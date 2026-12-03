@@ -307,7 +307,7 @@ App 被 push-to-start 唤醒时收件箱里还没有这张卡。`payload` 增量
 
 背景:ASC 5.4 整改后内嵌 Tailscale 退役,外网连自家 Mac 需要 P2P 打洞替代
 (方案见 DevPilot 仓 `~/.claude/plans/apple-acs-5-4-…` 与尖刺台账
-`spike-direct/README.md`,真机矩阵 GO)。relay 在其中只当**介绍人**:
+hook 仓 `Docs/direct-link-spike.md`,真机矩阵 GO)。relay 在其中只当**介绍人**:
 转发信令 + 提供 STUN 探测,**永不承载终端流量**(官网既有承诺不变)。
 
 信令通道:`p2p_signal` kind,Body 是不透明 JSON(hook `pkg/direct.Signal`,
