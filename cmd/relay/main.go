@@ -84,6 +84,9 @@ Usage:
                               POST /admin/snapshot instead — bbolt flock)
   devpilot-relay test-push   send a test push to a real device
                              [--relay URL] [--credential dpd_...] [--kind approval|task]
+                             stop this machine's hook first: sharing a daemon
+                             credential with a live hook livelocks the wait
+                             supersede until rate-limited
   devpilot-relay version
 `)
 }

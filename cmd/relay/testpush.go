@@ -84,18 +84,24 @@ func runTestPush(args []string) int {
 		if left := time.Until(deadline); left < park {
 			park = left
 		}
-		decision, err := waitDecision(ctx, client, base, *cred, park)
-		if err != nil {
+		decision, waitErr := waitDecision(ctx, client, base, *cred, park)
+		if waitErr != nil {
 			if ctx.Err() != nil {
 				fmt.Println("timed out while waiting for decision (check the iPhone to see whether the push arrived)")
 				return 0
 			}
-			fmt.Fprintf(os.Stderr, "wait failed: %v\n", err)
+			fmt.Fprintf(os.Stderr, "wait failed: %v\n", waitErr)
 			return 1
 		}
 		if decision != nil {
 			fmt.Printf("decision received: %s (approval_id=%s)\n", decision.Decision, decision.ApprovalID)
 			return 0
+		}
+		if waitErr != nil && strings.Contains(waitErr.Error(), "HTTP 429") {
+			fmt.Fprintln(os.Stderr, "hint: HTTP 429 on wait — a live hook is long-polling with the same")
+			fmt.Fprintln(os.Stderr, "daemon credential; the two waiters supersede each other until rate-limited.")
+			fmt.Fprintln(os.Stderr, "stop this machine's hook, then re-run test-push.")
+			return 1
 		}
 	}
 	fmt.Println("timed out while waiting for decision (check the iPhone to see whether the push arrived)")
