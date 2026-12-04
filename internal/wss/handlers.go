@@ -10,34 +10,42 @@ import (
 	"github.com/devpilot-app/apns/pkg/wire"
 )
 
-// onEvent 处理 daemon 上行事件：分配 seq、落库、路由、回 ack。
+// onEvent 处理 daemon 上行事件（WSS 通道）：共用 ingest 管线，回 ack。
 func (h *Hub) onEvent(ctx context.Context, c *Conn, env *wire.Envelope) {
-	if c.Role != wire.RoleDaemon || env.DaemonID != c.DaemonID {
+	if c.Role != wire.RoleDaemon {
 		h.ack(c, env.MsgID, env.EventID, env.ApprovalID, wire.AckRejected)
 		return
+	}
+	status := h.Ingest(ctx, c.DaemonID, c.Tier, env)
+	h.ack(c, env.MsgID, env.EventID, env.ApprovalID, status)
+}
+
+// Ingest 是 daemon 上行事件的唯一处理管线（WSS onEvent 与 POST /v1/events
+// 共用）：归属校验 → 配额 → 分配 seq 落库 → pending/close 状态机 → WS 扇出
+// + APNs。返回逐条 ack 状态。
+func (h *Hub) Ingest(ctx context.Context, daemonID string, tier store.Tier, env *wire.Envelope) wire.AckStatus {
+	if env.DaemonID != daemonID {
+		return wire.AckRejected
 	}
 	// 速率闸最前、AppendInbox 之前：被拒不烧 seq、不写收件箱、不扇出 APNs。
 	// daemon 收到 rejected 即终态丢弃（删 WAL），无重试风暴。
-	if h.cfg.Quota != nil && !h.cfg.Quota.AllowEvent(c.Tier, c.DaemonID, env.Type) {
+	if h.cfg.Quota != nil && !h.cfg.Quota.AllowEvent(tier, daemonID, env.Type) {
 		h.cfg.Metrics.IncQuotaRejected("rate_event")
-		h.log.Warn("event rejected by rate limit", "daemon_id", c.DaemonID,
+		h.log.Warn("event rejected by rate limit", "daemon_id", daemonID,
 			"event_id", env.EventID, "type", env.Type)
-		h.ack(c, env.MsgID, env.EventID, env.ApprovalID, wire.AckRejected)
-		return
+		return wire.AckRejected
 	}
 	now := h.now().Unix()
-	stored, duplicate, err := h.cfg.Store.AppendInbox(c.DaemonID, *env, now)
+	stored, duplicate, err := h.cfg.Store.AppendInbox(daemonID, *env, now)
 	if err != nil {
 		h.log.Error("failed to append inbox", "event_id", env.EventID, "err", err)
-		h.ack(c, env.MsgID, env.EventID, env.ApprovalID, wire.AckRejected)
-		return
+		return wire.AckRejected
 	}
 	h.cfg.Metrics.IncEvent(string(env.Type))
 	if duplicate {
 		// 重复事件不重复入箱、不重复推送；ack 让 daemon 清 WAL。
 		h.cfg.Metrics.IncDedup()
-		h.ack(c, env.MsgID, env.EventID, env.ApprovalID, wire.AckAccepted)
-		return
+		return wire.AckAccepted
 	}
 
 	if stored.Type == wire.EventApprovalRequired {
@@ -51,8 +59,7 @@ func (h *Hub) onEvent(ctx context.Context, c *Conn, env *wire.Envelope) {
 		}
 		if err := h.cfg.Store.PutPending(p); err != nil {
 			h.log.Error("failed to record pending approval", "approval_id", stored.ApprovalID, "err", err)
-			h.ack(c, env.MsgID, env.EventID, env.ApprovalID, wire.AckRejected)
-			return
+			return wire.AckRejected
 		}
 		h.log.Info("approval created", "approval_id", stored.ApprovalID,
 			"daemon_id", stored.DaemonID, "session_id", stored.SessionID,
@@ -76,7 +83,7 @@ func (h *Hub) onEvent(ctx context.Context, c *Conn, env *wire.Envelope) {
 
 	h.sendToApps(stored.DaemonID, stored)
 	h.notify(ctx, stored, "")
-	h.ack(c, env.MsgID, env.EventID, env.ApprovalID, wire.AckAccepted)
+	return wire.AckAccepted
 }
 
 // onDecision 处理 App 决策：first-wins 落库，必要时转发给 daemon。
@@ -332,13 +339,18 @@ func (h *Hub) forwardDecision(daemonID string, d wire.Decision) {
 	c := h.daemons[daemonID]
 	h.mu.RUnlock()
 	if c == nil {
-		// daemon 离线：决策已落库，重连后由 replayDecisions 补发。
+		// daemon 离线：决策已落库，重连/下一次 wait 由补发通道取走
+		// （WS = replayDecisions；HTTP = UndeliveredDecisions）。
 		h.log.Info("daemon offline; decision will replay on reconnect", "daemon_id", daemonID, "approval_id", d.ApprovalID)
-		return
 	}
-	if err := c.Send(d); err != nil {
-		h.log.Warn("failed to forward decision", "daemon_id", daemonID, "approval_id", d.ApprovalID, "err", err)
+	if c != nil {
+		if err := c.Send(d); err != nil {
+			h.log.Warn("failed to forward decision", "daemon_id", daemonID, "approval_id", d.ApprovalID, "err", err)
+		}
 	}
+	// HTTP daemon 的挂起 wait 醒来重读 UndeliveredDecisions（WS daemon 无
+	// 挂起，唤醒是 no-op）。
+	h.WakeDaemon(daemonID)
 }
 
 func (h *Hub) sendToApps(daemonID string, env wire.Envelope) {

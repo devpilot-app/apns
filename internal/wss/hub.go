@@ -73,6 +73,15 @@ type Hub struct {
 	mu      sync.RWMutex
 	daemons map[string]*Conn
 	apps    map[string]*Conn
+
+	// ---- daemon HTTP 传输的在途状态（Stage 2a）----
+	// waiters 是长轮询的唤醒信箱（每 daemon 一挂起，新 wait 顶旧）；
+	// lastWait 是 presence 依据（挂起请求到达时刻）；signalQueue 收留
+	// 发给无 WS 连接 daemon 的直连信令（rendezvous 转投，wait 领取）。
+	httpMu      sync.Mutex
+	waiters     map[string][]chan struct{}
+	lastWait    map[string]time.Time
+	signalQueue map[string][]wire.P2PSignal
 }
 
 // New 创建 Hub。
@@ -87,30 +96,155 @@ func New(cfg Config) *Hub {
 		cfg.Metrics = metrics.New()
 	}
 	return &Hub{
-		cfg:     cfg,
-		log:     cfg.Logger,
-		now:     cfg.Now,
-		daemons: make(map[string]*Conn),
-		apps:    make(map[string]*Conn),
+		cfg:         cfg,
+		log:         cfg.Logger,
+		now:         cfg.Now,
+		daemons:     make(map[string]*Conn),
+		apps:        make(map[string]*Conn),
+		waiters:     make(map[string][]chan struct{}),
+		lastWait:    make(map[string]time.Time),
+		signalQueue: make(map[string][]wire.P2PSignal),
 	}
 }
 
 // ErrDaemonOffline 表示 daemon 当前没有在线连接（HTTP 会合用）。
 var ErrDaemonOffline = errors.New("wss: daemon offline")
 
+// waitGrace 是「有挂起 wait 即视为在场」的宽限窗：HTTP daemon 的等待循环
+// 挂起窗 ≤25s，正常轮询节奏下 presence 恒新鲜；进程死掉后 5s 内过期。
+const waitGrace = 5 * time.Second
+
+// maxQueuedSignals 是单个 daemon 信令队列的容量（rendezvous 的 20 条/10s
+// 每设备限流已在上游兜住量级，这里只防异常堆积）。
+const maxQueuedSignals = 32
+
 // Features 返回 hello_ack 广播的能力位（GET /v1/features 同源下发）。
 func (h *Hub) Features() []string { return h.cfg.DirectFeatures }
 
-// SignalToDaemon 把直连信令经 daemon 的在线连接送出（HTTP 会合用：
-// App 的 offer 走 REST 进来，answer 仍从 daemon 的 WS 回流）。
+// SignalToDaemon 把直连信令送给 daemon：优先在线 WS 连接（Stage 1 形态）；
+// 无 WS 但有挂起 wait（Stage 2a HTTP daemon）则入队并唤醒，wait 响应领取；
+// 两者皆无 = 离线。
 func (h *Hub) SignalToDaemon(daemonID string, sig wire.P2PSignal) error {
 	h.mu.RLock()
 	c := h.daemons[daemonID]
 	h.mu.RUnlock()
+	if c != nil {
+		return c.Send(sig)
+	}
+	if h.QueueSignal(daemonID, sig) {
+		return nil
+	}
+	return ErrDaemonOffline
+}
+
+// SignalToApp 把 answer 送给在线 App 的 WS 连接（legacy 扇出；HTTP 会合
+// 优先在 server 层的 rendezvous Resolve）。App 离线返回错误（调用方 202）。
+func (h *Hub) SignalToApp(sig wire.P2PSignal) error {
+	h.mu.RLock()
+	c := h.apps[sig.DeviceID]
+	h.mu.RUnlock()
 	if c == nil {
-		return ErrDaemonOffline
+		return errors.New("wss: app offline")
 	}
 	return c.Send(sig)
+}
+
+// ParkWait 为该 daemon 登记一个长轮询挂起（presence 刷新 + 顶掉旧挂起）。
+// 返回唤醒通道与解除登记的 cancel（请求收尾 defer 调）。旧挂起被关闭——
+// 等待方醒来后重新收集，通常为空即回 204。
+func (h *Hub) ParkWait(daemonID string) (<-chan struct{}, func()) {
+	wake := make(chan struct{})
+	h.httpMu.Lock()
+	olds := h.waiters[daemonID]
+	h.waiters[daemonID] = []chan struct{}{wake}
+	h.lastWait[daemonID] = h.now()
+	h.httpMu.Unlock()
+	for _, old := range olds {
+		close(old) // 顶替：旧请求醒来走 204 收场
+	}
+	return wake, func() {
+		h.httpMu.Lock()
+		defer h.httpMu.Unlock()
+		if ws := h.waiters[daemonID]; len(ws) == 1 && ws[0] == wake {
+			delete(h.waiters, daemonID)
+		} else {
+			for i, w := range ws {
+				if w == wake {
+					h.waiters[daemonID] = append(ws[:i], ws[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+}
+
+// WakeDaemon 唤醒该 daemon 的全部挂起 wait（decision 落地 / 信令入队后调）。
+// 唤醒方不保证队列有货（可能是顶替唤醒），等待方醒来重收集、空则 204。
+func (h *Hub) WakeDaemon(daemonID string) {
+	h.httpMu.Lock()
+	ws := h.waiters[daemonID]
+	delete(h.waiters, daemonID)
+	h.httpMu.Unlock()
+	for _, w := range ws {
+		close(w)
+	}
+}
+
+// DrainWaits 关停时唤醒全部挂起（http.Server Shutdown 的 10s 预算不被
+// 25s 挂起窗占满）。
+func (h *Hub) DrainWaits() {
+	h.httpMu.Lock()
+	all := h.waiters
+	h.waiters = make(map[string][]chan struct{})
+	h.httpMu.Unlock()
+	for _, ws := range all {
+		for _, w := range ws {
+			close(w)
+		}
+	}
+}
+
+// QueueSignal 把发往无 WS 连接 daemon 的信令入队（daemon 需在场——有活跃
+// wait）。队列满或不在场返回 false（调用方按离线处理）。
+func (h *Hub) QueueSignal(daemonID string, sig wire.P2PSignal) bool {
+	h.httpMu.Lock()
+	defer h.httpMu.Unlock()
+	if h.now().Sub(h.lastWait[daemonID]) > waitGrace {
+		return false
+	}
+	q := append(h.signalQueue[daemonID], sig)
+	if len(q) > maxQueuedSignals {
+		h.log.Warn("daemon signal queue overflow, dropping oldest", "daemon_id", daemonID)
+		q = q[1:]
+	}
+	h.signalQueue[daemonID] = q
+	// 队列有货立即唤醒（锁外 WakeDaemon 会再取锁——先出锁）
+	go h.WakeDaemon(daemonID)
+	return true
+}
+
+// TakeSignals 领走该 daemon 排队的全部信令（wait 响应组装时调）。
+func (h *Hub) TakeSignals(daemonID string) []wire.P2PSignal {
+	h.httpMu.Lock()
+	defer h.httpMu.Unlock()
+	sigs := h.signalQueue[daemonID]
+	delete(h.signalQueue, daemonID)
+	return sigs
+}
+
+// HTTPDaemonsPresent 返回宽限窗内有挂起 wait 的 daemon 数（指标：
+// devpilot_daemon_http_presence，2b 的发版闸门看它与 ws 连接数此消彼长）。
+func (h *Hub) HTTPDaemonsPresent() int {
+	h.httpMu.Lock()
+	defer h.httpMu.Unlock()
+	n := 0
+	now := h.now()
+	for _, at := range h.lastWait {
+		if now.Sub(at) <= waitGrace {
+			n++
+		}
+	}
+	return n
 }
 
 // KickDevice 主动断开指定设备的在线连接（设备解绑后调用）：

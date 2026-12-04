@@ -20,6 +20,9 @@ type Metrics struct {
 
 	// Gauges 由 server 注入，避免 metrics 反向依赖 store。
 	DaemonConns func() int
+	// HTTPDaemons 是宽限窗内有挂起 wait 的 daemon 数（Stage 2a;2b 的发版
+	// 闸门看它与 devpilot_daemon_connections(ws) 此消彼长）。
+	HTTPDaemons func() int
 	AppConns    func() int
 	Pending     func() int
 	BansActive  func() int
@@ -74,8 +77,12 @@ func (m *Metrics) Render() string {
 	writeCounters(&b, "devpilot_quota_rejected_total", "kind", &m.quota)
 
 	if m.DaemonConns != nil {
-		b.WriteString("# HELP devpilot_daemon_connections Online daemon connections\n# TYPE devpilot_daemon_connections gauge\n")
+		b.WriteString("# HELP devpilot_daemon_connections Online daemon connections (WebSocket)\n# TYPE devpilot_daemon_connections gauge\n")
 		fmt.Fprintf(&b, "devpilot_daemon_connections %d\n", m.DaemonConns())
+	}
+	if m.HTTPDaemons != nil {
+		b.WriteString("# HELP devpilot_daemon_http_presence Daemons present via long-poll wait (HTTP transport)\n# TYPE devpilot_daemon_http_presence gauge\n")
+		fmt.Fprintf(&b, "devpilot_daemon_http_presence %d\n", m.HTTPDaemons())
 	}
 	if m.AppConns != nil {
 		b.WriteString("# HELP devpilot_app_connections Online app connections\n# TYPE devpilot_app_connections gauge\n")

@@ -22,6 +22,7 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/devpilot-app/apns/internal/id"
 	"github.com/devpilot-app/apns/internal/metrics"
 	"github.com/devpilot-app/apns/internal/pairing"
 	"github.com/devpilot-app/apns/internal/proentitlement"
@@ -45,6 +46,17 @@ const (
 	pendingLimit         = 60 // 对账拉取:每设备每分钟
 	featuresLimit        = 30 // 能力位:每设备每分钟
 	defaultRendezvousTTL = 12 * time.Second
+	// daemon HTTP 传输(Stage 2a)。正常节奏:wait 2-4 次/min(挂起窗 25s),
+	// events/acks 只在有事时打。
+	eventsLimit       = 240 // WAL 批量上报:每 daemon 每分钟
+	waitLimit         = 200 // 长轮询:每 daemon 每分钟
+	daemonAcksLimit   = 120 // 决策回执:每 daemon 每分钟
+	daemonSignalLimit = 60  // answer 上行:每 daemon 每分钟
+	// maxEventsBodyBytes 是 POST /v1/events 的独立 body 帽(全局 64KiB
+	// 装不下批量 envelope;与 WSS readLimit 同参数)。
+	maxEventsBodyBytes = 1 << 20
+	defaultWaitTimeout = 25 * time.Second
+	maxWaitTimeout     = 25 * time.Second
 )
 
 // Config 是 server 依赖。
@@ -72,13 +84,20 @@ type Config struct {
 	ProVerifier *proentitlement.Verifier
 	// Rendezvous 是直连会合的挂起槽注册表;nil 时 New 补默认(测试可注入假件)。
 	Rendezvous *rendezvous.Registry
-	// 三个客户端面限流器;nil 时 New 补默认。
+	// 客户端面与 daemon 面限流器;nil 时 New 补默认。
 	RendezvousLimiter *ratelimit.Limiter
 	PendingLimiter    *ratelimit.Limiter
 	FeaturesLimiter   *ratelimit.Limiter
+	EventsLimiter     *ratelimit.Limiter
+	WaitLimiter       *ratelimit.Limiter
+	AcksLimiter       *ratelimit.Limiter
+	DaemonSignalLimiter *ratelimit.Limiter
 	// RendezvousTimeout 是会合请求挂起等待 answer 的时长;0 时 New 补默认。
 	// 12s < 客户端 URLSession 超时(15s),保证 relay 先于客户端收敛。
 	RendezvousTimeout time.Duration
+	// WaitTimeout 是 daemon 长轮询的挂起窗上限;0 时 New 补默认 25s
+	// (低于常规 NAT/载运商 ~30s 空闲超时,客户端超时另留余量)。
+	WaitTimeout time.Duration
 }
 
 // Server 实现 http.Handler。
@@ -126,9 +145,25 @@ func New(cfg Config) (*Server, error) {
 	if cfg.RendezvousTimeout <= 0 {
 		cfg.RendezvousTimeout = defaultRendezvousTTL
 	}
+	if cfg.EventsLimiter == nil {
+		cfg.EventsLimiter = ratelimit.New(eventsLimit, time.Minute, cfg.Now)
+	}
+	if cfg.WaitLimiter == nil {
+		cfg.WaitLimiter = ratelimit.New(waitLimit, time.Minute, cfg.Now)
+	}
+	if cfg.AcksLimiter == nil {
+		cfg.AcksLimiter = ratelimit.New(daemonAcksLimit, time.Minute, cfg.Now)
+	}
+	if cfg.DaemonSignalLimiter == nil {
+		cfg.DaemonSignalLimiter = ratelimit.New(daemonSignalLimit, time.Minute, cfg.Now)
+	}
+	if cfg.WaitTimeout <= 0 {
+		cfg.WaitTimeout = defaultWaitTimeout
+	}
 	m := cfg.Metrics
 	m.DaemonConns = func() int { d, _ := cfg.Hub.Counts(); return d }
 	m.AppConns = func() int { _, a := cfg.Hub.Counts(); return a }
+	m.HTTPDaemons = cfg.Hub.HTTPDaemonsPresent
 	m.Pending = func() int { n, _ := cfg.Store.CountPending(cfg.Now().Unix()); return n }
 	return &Server{cfg: cfg, log: cfg.Logger, now: cfg.Now}, nil
 }
@@ -148,6 +183,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/devices/token", s.handleDeviceToken)
 	mux.HandleFunc("DELETE /v1/device", s.handleDeleteDevice)
 	mux.HandleFunc("DELETE /v1/daemon", s.handleDeleteDaemon)
+	mux.HandleFunc("POST /v1/events", s.handleEvents)
+	mux.HandleFunc("GET /v1/daemon/wait", s.handleDaemonWait)
+	mux.HandleFunc("POST /v1/daemon/acks", s.handleDaemonAcks)
+	mux.HandleFunc("POST /v1/signal", s.handleDaemonSignal)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
@@ -614,6 +653,228 @@ func (s *Server) handleDecisionREST(w http.ResponseWriter, r *http.Request) {
 	}
 	s.cfg.Metrics.IncDecision(string(decision), string(status))
 	writeJSON(w, http.StatusOK, map[string]string{"status": string(status)})
+}
+
+// ---------- daemon HTTP 传输(Stage 2a:WAL 上报 / 长轮询 / 回执 / answer) ----------
+
+// decodeJSONLimit 是 decodeJSON 的独立 body 帽变体(/v1/events 批量口需要
+// 1MiB;其余端点沿用全局 64KiB)。
+func decodeJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "request body is not valid JSON")
+		return false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "request body contains trailing data")
+		return false
+	}
+	return true
+}
+
+// handleEvents 是 daemon 的 WAL 批量上报口(替代 WSS event 帧的 pump)。
+// 逐条走与 WSS onEvent 完全相同的 ingest(归属/配额/落库/扇出),响应按序
+// 回 ack——daemon 收 accepted 即删 WAL 条目,rejected 终态丢弃,与 WSS 语义
+// 逐字一致。
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	daemon, ok := s.authDaemon(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid daemon credential")
+		return
+	}
+	if !s.cfg.EventsLimiter.Allow(daemon.ID) {
+		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
+	var req wire.EventsRequest
+	if !decodeJSONLimit(w, r, &req, maxEventsBodyBytes) {
+		return
+	}
+	if len(req.Events) == 0 {
+		writeError(w, http.StatusBadRequest, "events must not be empty")
+		return
+	}
+	if len(req.Events) > wire.MaxBatchEvents {
+		writeError(w, http.StatusRequestEntityTooLarge, "too many events in one batch")
+		return
+	}
+	now := s.now().Unix()
+	resp := wire.EventsResponse{Acks: make([]wire.Ack, 0, len(req.Events))}
+	for i := range req.Events {
+		env := &req.Events[i]
+		status := wire.AckRejected
+		if err := env.Validate(); err != nil {
+			s.log.Warn("event envelope invalid (batch)", "daemon_id", daemon.ID,
+				"event_id", env.EventID, "err", err)
+		} else {
+			status = s.cfg.Hub.Ingest(r.Context(), daemon.ID, daemon.Tier, env)
+		}
+		resp.Acks = append(resp.Acks, wire.Ack{
+			V: wire.Version, Kind: wire.KindAck, MsgID: id.New(),
+			RefMsgID: env.MsgID, EventID: env.EventID, ApprovalID: env.ApprovalID,
+			Status: status, TS: now,
+		})
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleDaemonWait 是 daemon 的长轮询下行口(替代 WSS 的 readLoop):
+// 决策补发 + 直连信令 + 能力位一次拿全;空载挂起到超时回 204。每 daemon
+// 一挂起,新 wait 顶旧(旧请求立即 204 收场)。在线副作用(观察 IP/时刻)
+// 从 WSS 建连搬到本端点,60s 节流。
+func (s *Server) handleDaemonWait(w http.ResponseWriter, r *http.Request) {
+	daemon, ok := s.authDaemon(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid daemon credential")
+		return
+	}
+	if !s.cfg.WaitLimiter.Allow(daemon.ID) {
+		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
+	now := s.now().Unix()
+	if now-daemon.LastSeenAt > 60 {
+		_ = s.cfg.Store.SetDaemonObservedIP(daemon.ID, s.ipOf(r), now)
+	}
+	timeout := s.cfg.WaitTimeout
+	if raw := r.URL.Query().Get("timeout"); raw != "" {
+		if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs >= 1 {
+			timeout = min(time.Duration(secs)*time.Second, maxWaitTimeout)
+		}
+	}
+	wake, cancel := s.cfg.Hub.ParkWait(daemon.ID)
+	defer cancel()
+
+	collect := func() wire.WaitResponse {
+		resp := wire.WaitResponse{
+			ServerTS: s.now().Unix(),
+			Features: s.cfg.Hub.Features(),
+		}
+		if items, err := s.cfg.Store.UndeliveredDecisions(daemon.ID, s.now().Unix()); err != nil {
+			s.log.Error("failed to read undelivered decisions", "daemon_id", daemon.ID, "err", err)
+		} else {
+			for _, p := range items {
+				resp.Decisions = append(resp.Decisions, wire.Decision{
+					V: wire.Version, Kind: wire.KindDecision, MsgID: id.New(),
+					ApprovalID: p.ApprovalID, Decision: wire.DecisionKind(p.Decision),
+					Choice: p.Choice, TS: s.now().Unix(),
+				})
+			}
+		}
+		resp.Signals = s.cfg.Hub.TakeSignals(daemon.ID)
+		return resp
+	}
+
+	respond := func(resp wire.WaitResponse) {
+		w.Header().Set("Cache-Control", "no-store")
+		writeJSON(w, http.StatusOK, resp)
+	}
+	resp := collect()
+	if len(resp.Decisions) > 0 || len(resp.Signals) > 0 {
+		respond(resp)
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-wake:
+		// 唤醒可能是顶替或空唤醒:重收集,有货 200,无货 204(客户端循环继续)
+		if resp := collect(); len(resp.Decisions) > 0 || len(resp.Signals) > 0 {
+			respond(resp)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	case <-timer.C:
+		w.WriteHeader(http.StatusNoContent)
+	case <-r.Context().Done():
+		// 客户端断开(升级 hook/停机排空等),无需响应
+	}
+}
+
+// handleDaemonAcks 是 daemon 的决策回执口(替代 WSS ack 帧):
+// 标记已送达,重连/补发不再重放。与 WSS onAck 同语义:approval_id 为空的
+// 条目跳过,其余无论 status 一律标记(accepted/expired/unknown 都是终态)。
+func (s *Server) handleDaemonAcks(w http.ResponseWriter, r *http.Request) {
+	daemon, ok := s.authDaemon(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid daemon credential")
+		return
+	}
+	if !s.cfg.AcksLimiter.Allow(daemon.ID) {
+		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
+	var req wire.AcksRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	for _, a := range req.Acks {
+		if a.ApprovalID == "" {
+			continue
+		}
+		if err := s.cfg.Store.MarkDecisionDelivered(a.ApprovalID); err != nil {
+			s.log.Warn("failed to mark decision delivered", "approval_id", a.ApprovalID, "err", err)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// handleDaemonSignal 是 hook answer 的上行口(替代 WSS p2p_signal daemon→app):
+// 优先完成挂起的 HTTP 会合请求(answer 直接返回给手机);未命中走 legacy WS
+// App 扇出;两者皆无 = 该设备根本不在收(202 = 已受理无投递,与 WSS 静默
+// 丢弃语义对齐——hook 不重试 answer)。
+func (s *Server) handleDaemonSignal(w http.ResponseWriter, r *http.Request) {
+	daemon, ok := s.authDaemon(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid daemon credential")
+		return
+	}
+	if !s.cfg.DaemonSignalLimiter.Allow(daemon.ID) {
+		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
+	var sig wire.P2PSignal
+	if !decodeJSON(w, r, &sig) {
+		return
+	}
+	if err := sig.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid p2p_signal envelope")
+		return
+	}
+	if sig.DaemonID != daemon.ID {
+		writeError(w, http.StatusBadRequest, "daemon_id does not match this credential")
+		return
+	}
+	// 与 WSS onP2PSignal 的 daemon→app 分支同款授权:目标必须是已绑定设备。
+	devices, err := s.cfg.Store.DevicesForDaemon(daemon.ID)
+	if err != nil {
+		s.internal(w, "failed to read devices for p2p_signal", err)
+		return
+	}
+	bound := false
+	for _, d := range devices {
+		if d.ID == sig.DeviceID {
+			bound = true
+			break
+		}
+	}
+	if !bound {
+		writeError(w, http.StatusForbidden, "device not bound")
+		return
+	}
+	// HTTP 会合优先(answer 在手机的请求响应里返回)。
+	if s.cfg.Rendezvous.Resolve(sig) {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// legacy WS App 扇出(旧版 App)。
+	if err := s.cfg.Hub.SignalToApp(sig); err == nil {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
 }
 
 // ---------- 生命周期 ----------

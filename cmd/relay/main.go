@@ -247,6 +247,8 @@ func runServe(args []string) int {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
+	// 关停排空:daemon 长轮询挂起窗 25s,不排空会吃掉 Shutdown 的 10s 预算
+	httpSrv.RegisterOnShutdown(hub.DrainWaits)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

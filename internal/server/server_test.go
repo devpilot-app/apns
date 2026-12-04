@@ -68,6 +68,8 @@ type testEnvOpts struct {
 	DirectFeatures []string
 	// RendezvousTimeout 覆盖会合挂起窗默认值(超时用例缩短到毫秒级)。
 	RendezvousTimeout time.Duration
+	// WaitTimeout 覆盖 daemon 长轮询挂起窗默认值(超时用例缩短到毫秒级)。
+	WaitTimeout time.Duration
 }
 
 func newTestEnvOpts(t *testing.T, o testEnvOpts) *testEnv {
@@ -86,6 +88,7 @@ func newTestEnvOpts(t *testing.T, o testEnvOpts) *testEnv {
 		Store: st, Hub: hub, Metrics: m,
 		Bans: o.Bans, TrustedProxyCount: o.TrustedProxyCount, MetricsToken: o.MetricsToken,
 		ProVerifier: o.ProVerifier, Rendezvous: rdv, RendezvousTimeout: o.RendezvousTimeout,
+		WaitTimeout: o.WaitTimeout,
 	})
 	if err != nil {
 		t.Fatal(err)

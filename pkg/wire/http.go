@@ -16,3 +16,46 @@ type FeaturesResponse struct {
 	// （hello_ack.ServerTS 的 HTTP 等价物）。
 	ServerTS int64 `json:"server_ts"`
 }
+
+// MaxBatchEvents 是 POST /v1/events 单批事件数上限（WAL flush 的批量口）。
+// WAL 正常积压量级是个位数（断线重连后一次性补发），100 足够。
+const MaxBatchEvents = 100
+
+// EventsRequest 是 POST /v1/events 的请求体：daemon 的 WAL 批量上报。
+// 逐条 envelope 走与 WSS onEvent 完全相同的 ingest（配额/落库/扇出），
+// 响应按序回 ack。daemon 专用（Stage 2a）。
+type EventsRequest struct {
+	Events []Envelope `json:"events"`
+}
+
+// EventsResponse 是 POST /v1/events 的响应体：逐条 ack，与请求 events
+// 同序同下标。
+type EventsResponse struct {
+	Acks []Ack `json:"acks"`
+}
+
+// WaitResponse 是 GET /v1/daemon/wait 的响应体（daemon 长轮询下行口）：
+// 决策补发 + 直连信令 + 能力位 + 服务器时刻，一次拿全。空载挂起到超时
+// 回 204。
+type WaitResponse struct {
+	// ServerTS 是响应快照时刻（Unix 秒）。
+	ServerTS int64 `json:"server_ts"`
+	// Features 与 hello_ack.Features 同源（能力位下发；每轮随行,
+	// 客户端去重后才回调,防 STUN 保活循环被反复重启）。
+	Features []string `json:"features,omitempty"`
+	// Decisions 是尚未确认的决策补发（= WSS replayDecisions 同源）。
+	Decisions []Decision `json:"decisions,omitempty"`
+	// Signals 是排队的直连信令（daemon 无 WS 连接时 rendezvous 转投队列）。
+	Signals []P2PSignal `json:"signals,omitempty"`
+}
+
+// DecisionAck 是 daemon 对单条决策的回执（POST /v1/daemon/acks 批量体）。
+type DecisionAck struct {
+	ApprovalID string    `json:"approval_id"`
+	Status     AckStatus `json:"status"`
+}
+
+// AcksRequest 是 POST /v1/daemon/acks 的请求体。
+type AcksRequest struct {
+	Acks []DecisionAck `json:"acks"`
+}
