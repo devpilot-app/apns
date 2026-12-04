@@ -224,7 +224,7 @@ Logs are structured JSON (docker json-file driver, rotation capped).
 
 | Symptom | Diagnosis |
 |---|---|
-| WebSocket drops immediately after upgrade | Caddy missing `flush_interval -1`; or security group not allowing 443 |
+| All client transports are plain HTTPS long-poll — no proxy buffering flags are required.
 | `/readyz` 503 | `.p8` unreadable / wrong Key ID / wrong Team ID |
 | APNs 403 `ExpiredProviderToken` | Server clock drift; check chrony |
 | APNs 403 `BadCertificateEnvironment` | sandbox token sent to production |

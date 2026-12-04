@@ -412,3 +412,18 @@ tool_finished 在 gateway 出口(WAL 之前)过滤——全链路无消费者(Ap
 (终端已答对账载体,I4)/ task_complete / session_ended 照常上报;闸门模式的
 PreToolUse 审批走 approval_required 不受影响;适配器层照常产出(适配器语义
 测试不动)。
+
+### 18.5 2b 已落（v0.10，2026-12-04）
+
+`/ws/*`、internal/wss（hub/handlers/limiter）、coder/websocket 依赖、
+Caddy `flush_interval -1` 全部删除。审批状态机迁入 `internal/approval`
+（Ingest/决策/合成 close/APNs 扇出/迟到 token 补发）；daemon 在途状态迁入
+`internal/daemonlink`（长轮询挂起/在场/信令队列；吊销 = DropDaemon 排空，
+不再有「踢线」概念）。事件扇出面收窄为 APNs + 对账拉取（`GET /v1/pending`）。
+wire 删 WS-only kind（Hello/HelloAck/Ping/Pong/Resync/LAToken/LATokenAck、
+Role）与对应向量；ResyncResult/decision/ack/event/p2p_signal 保留。
+指标：`devpilot_daemon_connections` 语义 = 在场 daemon 数（HTTP 长轮询），
+与 `devpilot_daemon_http_presence` 同源双发；`app_connections` 删除。
+App 事件面 = APNs（起卡/横幅）+ 前台对账轮询；决策 REST 单路。
+已知取舍：HTTP daemon 离线检测最坏 ~30s（挂起窗 + 宽限），停 hook 后直连
+的「离线」判定比 WS 时代慢。

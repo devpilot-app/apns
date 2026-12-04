@@ -12,7 +12,7 @@ Two Go repos and one iOS app, one chain:
 |---|---|---|---|
 | What it is | iOS app (Swift/SwiftUI) | Go daemon on the dev machine | **Go relay on a cloud VPS** |
 | Responsibility | Terminal/SSH, inbox UI, approval panel, Live Activity, APNs token registration | Hook adapters (Claude Code / Codex / OpenCode / Gemini / Copilot / Cursor / Grok / Qwen), local gateway, event aggregation & rate limiting, offline buffering | **REST ingest (events/decisions/signal), pairing routing table, APNs push, Live Activity remote-update forwarding** |
-| Role in the chain | HTTP client (app side) | WS client → HTTP client (Stage 2) | **Routing + queueing** |
+| Role in the chain | HTTP client (app side) | HTTP client (daemon side) | **Routing + queueing** |
 | Code boundary | App-side integration (RelayChannel model, etc.) | The daemon; `pkg/wire` imported from `github.com/devpilot-app/apns` via go.mod | The whole relay + the **`pkg/wire` protocol type library (single source of truth for the wire protocol across all three ends)** |
 
 ```
