@@ -489,6 +489,12 @@ func (h *Hub) onP2PSignal(c *Conn, m *wire.P2PSignal) {
 			h.log.Warn("p2p_signal to unbound device dropped", "daemon_id", m.DaemonID, "device_id", m.DeviceID)
 			return
 		}
+		// HTTP 会合优先：answer 若命中挂起中的 rendezvous 请求，直接在该
+		// 请求的响应里返回给手机（新版 App 的通道）；未命中（设备无挂起
+		// 请求或已超时摘槽）再走 legacy WS 扇出（旧版 App）。
+		if h.cfg.Rendezvous != nil && h.cfg.Rendezvous.Resolve(*m) {
+			return
+		}
 		h.mu.RLock()
 		app := h.apps[m.DeviceID]
 		h.mu.RUnlock()

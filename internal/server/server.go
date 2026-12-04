@@ -26,6 +26,7 @@ import (
 	"github.com/devpilot-app/apns/internal/pairing"
 	"github.com/devpilot-app/apns/internal/proentitlement"
 	"github.com/devpilot-app/apns/internal/ratelimit"
+	"github.com/devpilot-app/apns/internal/rendezvous"
 	"github.com/devpilot-app/apns/internal/store"
 	"github.com/devpilot-app/apns/internal/wss"
 	"github.com/devpilot-app/apns/pkg/wire"
@@ -37,6 +38,13 @@ const (
 	// 配对端点限流收紧(防爆破,锚点 fail2ban 宽于人工误操作)。
 	pairLimit    = 15 // 每 IP 每分钟
 	pairAttempts = 10
+	// rendezvousLimit 是直连会合的每设备限流(20 条/10s,与 WSS 时代的
+	// p2p_signal 每连接令牌桶同参数:一次正常配对交互只有 2-4 条信令)。
+	rendezvousLimit      = 20
+	rendezvousWindow     = 10 * time.Second
+	pendingLimit         = 60 // 对账拉取:每设备每分钟
+	featuresLimit        = 30 // 能力位:每设备每分钟
+	defaultRendezvousTTL = 12 * time.Second
 )
 
 // Config 是 server 依赖。
@@ -62,6 +70,15 @@ type Config struct {
 	// 否则配对静默降 free、token 改档 422。nil = 不验(自建部署,客户端
 	// 自报直通——v1 行为)。
 	ProVerifier *proentitlement.Verifier
+	// Rendezvous 是直连会合的挂起槽注册表;nil 时 New 补默认(测试可注入假件)。
+	Rendezvous *rendezvous.Registry
+	// 三个客户端面限流器;nil 时 New 补默认。
+	RendezvousLimiter *ratelimit.Limiter
+	PendingLimiter    *ratelimit.Limiter
+	FeaturesLimiter   *ratelimit.Limiter
+	// RendezvousTimeout 是会合请求挂起等待 answer 的时长;0 时 New 补默认。
+	// 12s < 客户端 URLSession 超时(15s),保证 relay 先于客户端收敛。
+	RendezvousTimeout time.Duration
 }
 
 // Server 实现 http.Handler。
@@ -94,6 +111,21 @@ func New(cfg Config) (*Server, error) {
 	if cfg.AttemptLimiter == nil {
 		cfg.AttemptLimiter = ratelimit.New(pairAttempts, time.Minute, cfg.Now)
 	}
+	if cfg.Rendezvous == nil {
+		cfg.Rendezvous = rendezvous.New()
+	}
+	if cfg.RendezvousLimiter == nil {
+		cfg.RendezvousLimiter = ratelimit.New(rendezvousLimit, rendezvousWindow, cfg.Now)
+	}
+	if cfg.PendingLimiter == nil {
+		cfg.PendingLimiter = ratelimit.New(pendingLimit, time.Minute, cfg.Now)
+	}
+	if cfg.FeaturesLimiter == nil {
+		cfg.FeaturesLimiter = ratelimit.New(featuresLimit, time.Minute, cfg.Now)
+	}
+	if cfg.RendezvousTimeout <= 0 {
+		cfg.RendezvousTimeout = defaultRendezvousTTL
+	}
 	m := cfg.Metrics
 	m.DaemonConns = func() int { d, _ := cfg.Hub.Counts(); return d }
 	m.AppConns = func() int { _, a := cfg.Hub.Counts(); return a }
@@ -110,6 +142,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /ws/app", s.handleAppWS)
 	mux.HandleFunc("POST /v1/la-tokens", s.handleLATokenREST)
 	mux.HandleFunc("GET /v1/pending", s.handlePending)
+	mux.HandleFunc("GET /v1/features", s.handleFeatures)
+	mux.HandleFunc("POST /v1/rendezvous", s.handleRendezvous)
 	mux.HandleFunc("POST /v1/decisions", s.handleDecisionREST)
 	mux.HandleFunc("POST /v1/devices/token", s.handleDeviceToken)
 	mux.HandleFunc("DELETE /v1/device", s.handleDeleteDevice)
@@ -424,7 +458,19 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "invalid device credential")
 		return
 	}
+	if !s.cfg.PendingLimiter.Allow(device.ID) {
+		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
 	now := s.now().Unix()
+	// 在线副作用从 WSS 建连搬到对账请求：LastSeenAt 喂两处——APNs 扇出按
+	// token 归一时的「最新行」判定、身份 TTL 清理。60s 节流（device 行自带
+	// 上次时刻，读库免费），轮询风暴下不放大写放大。
+	if now-device.LastSeenAt > 60 {
+		_ = s.cfg.Store.TouchDevice(device.ID, now)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.cfg.Metrics.IncResync()
 	pending, err := s.cfg.Store.PendingForDaemon(device.DaemonID, now)
 	if err != nil {
 		s.internal(w, "failed to read pending approvals", err)
@@ -448,6 +494,83 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 		result.NextCursor = strconv.FormatInt(next, 10)
 	}
 	writeJSON(w, http.StatusOK, result)
+}
+
+// handleFeatures 下发能力位与服务器时刻：hello_ack.features / server_ts 的
+// HTTP 等价物，App 发起直连会合前取一次（同时校准时钟偏移）。
+func (s *Server) handleFeatures(w http.ResponseWriter, r *http.Request) {
+	device, ok := s.authDevice(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid device credential")
+		return
+	}
+	if !s.cfg.FeaturesLimiter.Allow(device.ID) {
+		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, wire.FeaturesResponse{
+		Features: s.cfg.Hub.Features(),
+		ServerTS: s.now().Unix(),
+	})
+}
+
+// handleRendezvous 是直连信令的 HTTP 会合：请求体携带 offer，answer 放在
+// 响应里返回——WSS 时代 offer/answer 各占一跳，这里一请求一响应共四跳，
+// 时延持平；冷启动还省掉 WS 握手的两个 RTT。
+//
+// 流程：鉴权 → daemon 归属校验 → 盖章 DeviceID（与 WSS onP2PSignal 同款
+// 授权，客户端自报值不可信）→ 挂槽 → 经 daemon 的在线连接转发 offer →
+// 挂起等 hook 的 answer 回流（wss onP2PSignal 的 daemon→app 分支 Resolve）。
+//
+// 预期失败也是即时响应（不再像 WSS 时代静默丢包让手机白等）：
+//   - 409 daemon_offline：Mac 不在线（hook 停机 / 正在重连）；
+//   - 409 superseded：同设备新 offer 顶掉了本槽；
+//   - 504 answer_timeout：挂起窗内 answer 未回流。
+// 三者都不计入 banGuard（见 banGuard 注释）。
+func (s *Server) handleRendezvous(w http.ResponseWriter, r *http.Request) {
+	device, ok := s.authDevice(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "invalid device credential")
+		return
+	}
+	if !s.cfg.RendezvousLimiter.Allow(device.ID) {
+		writeError(w, http.StatusTooManyRequests, "rate limited")
+		return
+	}
+	var sig wire.P2PSignal
+	if !decodeJSON(w, r, &sig) {
+		return
+	}
+	if err := sig.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid p2p_signal envelope")
+		return
+	}
+	if sig.DaemonID != device.DaemonID {
+		// 信令只允许发往自己的 daemon（与 onEvent/onDecision 的既有校验同级）。
+		writeError(w, http.StatusBadRequest, "daemon_id does not match this device")
+		return
+	}
+	sig.DeviceID = device.ID // 无条件盖章：发送方设备身份以凭据为准
+
+	slot := s.cfg.Rendezvous.Park(device.ID, device.DaemonID)
+	defer slot.Close()
+	if err := s.cfg.Hub.SignalToDaemon(device.DaemonID, sig); err != nil {
+		writeError(w, http.StatusConflict, "daemon_offline")
+		return
+	}
+	timer := time.NewTimer(s.cfg.RendezvousTimeout)
+	defer timer.Stop()
+	select {
+	case answer := <-slot.Done:
+		writeJSON(w, http.StatusOK, answer)
+	case <-slot.Drop:
+		writeError(w, http.StatusConflict, "superseded")
+	case <-timer.C:
+		writeError(w, http.StatusGatewayTimeout, "answer_timeout")
+	case <-r.Context().Done():
+		// 客户端断开：defer slot.Close 已摘槽，无需响应。
+	}
 }
 
 // ---------- 决策(LA 按钮 / 通知快捷钮的 REST 通道) ----------
@@ -587,6 +710,8 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 	}
 	// 踢掉该设备的在线连接：防止已注销 device 的僵尸连接继续收事件。
 	s.cfg.Hub.KickDevice(device.ID)
+	// 收场该设备挂起中的直连会合请求（凭据已死，客户端无需响应码）。
+	s.cfg.Rendezvous.CancelDevice(device.ID)
 	s.log.Info("device unbound", "device_id", device.ID, "daemon_id", device.DaemonID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -605,6 +730,8 @@ func (s *Server) handleDeleteDaemon(w http.ResponseWriter, r *http.Request) {
 	}
 	// 级联删除后凭据已失效，踢掉 daemon 及其名下设备的全部在线连接。
 	s.cfg.Hub.KickDaemon(daemon.ID)
+	// 收场该 daemon 名下挂起中的直连会合请求。
+	s.cfg.Rendezvous.CancelDaemon(daemon.ID)
 	s.log.Info("daemon revoked", "daemon_id", daemon.ID)
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -776,7 +903,11 @@ func (s *Server) banGuard(next http.Handler) http.Handler {
 			// token 不得把部署机自己 IP 灌进封禁表(自打 DEAD)。
 			return
 		}
-		if sw.status >= 400 {
+		// 409/504 不计失败：直连会合的 daemon_offline / superseded /
+		// answer_timeout 是预期业务结果（Mac 停机、手机重试、answer 慢），
+		// 不是认证异常——计入会把正常用户的 IP 灌进封禁表（100 次/300s
+		// 对连续重试的直连很容易触顶）。401/429 等照旧计数。
+		if sw.status >= 400 && sw.status != http.StatusConflict && sw.status != http.StatusGatewayTimeout {
 			s.cfg.Bans.RecordFailure(key)
 		}
 	})

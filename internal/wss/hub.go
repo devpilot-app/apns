@@ -12,6 +12,7 @@ import (
 
 	"github.com/devpilot-app/apns/internal/id"
 	"github.com/devpilot-app/apns/internal/metrics"
+	"github.com/devpilot-app/apns/internal/rendezvous"
 	"github.com/devpilot-app/apns/internal/quota"
 	"github.com/devpilot-app/apns/internal/store"
 	"github.com/devpilot-app/apns/pkg/wire"
@@ -57,6 +58,10 @@ type Config struct {
 	// main 装配为 ["direct"] + ["stun=<公网地址>"]（STUN responder 已启用时）；
 	// nil/空 = 不广播（客户端视为「本 relay 不支持直连」）。
 	DirectFeatures []string
+	// Rendezvous 是 HTTP 直连会合的挂起槽注册表（nil = 未启用：answer 只走
+	// legacy WS 扇出，旧版部署零影响）。daemon→app 方向的 answer 到达时
+	// 先尝试完成挂起的 HTTP 请求，未命中再走 WS。
+	Rendezvous *rendezvous.Registry
 }
 
 // Hub 维护在线连接并驱动事件/决策路由。
@@ -88,6 +93,24 @@ func New(cfg Config) *Hub {
 		daemons: make(map[string]*Conn),
 		apps:    make(map[string]*Conn),
 	}
+}
+
+// ErrDaemonOffline 表示 daemon 当前没有在线连接（HTTP 会合用）。
+var ErrDaemonOffline = errors.New("wss: daemon offline")
+
+// Features 返回 hello_ack 广播的能力位（GET /v1/features 同源下发）。
+func (h *Hub) Features() []string { return h.cfg.DirectFeatures }
+
+// SignalToDaemon 把直连信令经 daemon 的在线连接送出（HTTP 会合用：
+// App 的 offer 走 REST 进来，answer 仍从 daemon 的 WS 回流）。
+func (h *Hub) SignalToDaemon(daemonID string, sig wire.P2PSignal) error {
+	h.mu.RLock()
+	c := h.daemons[daemonID]
+	h.mu.RUnlock()
+	if c == nil {
+		return ErrDaemonOffline
+	}
+	return c.Send(sig)
 }
 
 // KickDevice 主动断开指定设备的在线连接（设备解绑后调用）：

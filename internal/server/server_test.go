@@ -21,6 +21,7 @@ import (
 	"github.com/devpilot-app/apns/internal/proentitlement"
 	"github.com/devpilot-app/apns/internal/quota"
 	"github.com/devpilot-app/apns/internal/ratelimit"
+	"github.com/devpilot-app/apns/internal/rendezvous"
 	"github.com/devpilot-app/apns/internal/store"
 	"github.com/devpilot-app/apns/internal/wss"
 	"github.com/devpilot-app/apns/pkg/wire"
@@ -65,6 +66,8 @@ type testEnvOpts struct {
 	ProVerifier *proentitlement.Verifier
 	// DirectFeatures 透传给 hub，hello_ack 能力位测试用。
 	DirectFeatures []string
+	// RendezvousTimeout 覆盖会合挂起窗默认值(超时用例缩短到毫秒级)。
+	RendezvousTimeout time.Duration
 }
 
 func newTestEnvOpts(t *testing.T, o testEnvOpts) *testEnv {
@@ -75,11 +78,14 @@ func newTestEnvOpts(t *testing.T, o testEnvOpts) *testEnv {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	m := metrics.New()
-	hub := wss.New(wss.Config{Store: st, Metrics: m, Notifier: o.Notifier, Quota: o.Quota, DirectFeatures: o.DirectFeatures})
+	// Hub 与 Server 必须共用同一注册表(answer 经 daemon WS 回流时由 hub
+	// Resolve 完成挂起的 HTTP 请求)——与 main.go 的装配同构。
+	rdv := rendezvous.New()
+	hub := wss.New(wss.Config{Store: st, Metrics: m, Notifier: o.Notifier, Quota: o.Quota, DirectFeatures: o.DirectFeatures, Rendezvous: rdv})
 	srv, err := New(Config{
 		Store: st, Hub: hub, Metrics: m,
 		Bans: o.Bans, TrustedProxyCount: o.TrustedProxyCount, MetricsToken: o.MetricsToken,
-		ProVerifier: o.ProVerifier,
+		ProVerifier: o.ProVerifier, Rendezvous: rdv, RendezvousTimeout: o.RendezvousTimeout,
 	})
 	if err != nil {
 		t.Fatal(err)

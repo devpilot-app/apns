@@ -1,0 +1,24 @@
+{
+  "cases": [
+    {
+      "name": "features_response_full",
+      "json": {
+        "features": ["direct", "stun=relay.example.com:443"],
+        "server_ts": 1733300000
+      }
+    },
+    {
+      "name": "features_response_no_stun",
+      "json": {
+        "features": ["direct"],
+        "server_ts": 1733300000
+      }
+    },
+    {
+      "name": "features_response_no_direct",
+      "json": {
+        "server_ts": 1733300000
+      }
+    }
+  ]
+}

@@ -9,7 +9,7 @@
 
 services:
   relay:
-    image: ghcr.io/devpilot-app/devpilot-relay:0.7
+    image: ghcr.io/devpilot-app/devpilot-relay:0.8
     container_name: devpilot-relay
     restart: unless-stopped
     env_file:

@@ -28,6 +28,7 @@ import (
 	"github.com/devpilot-app/apns/internal/metrics"
 	"github.com/devpilot-app/apns/internal/proentitlement"
 	"github.com/devpilot-app/apns/internal/quota"
+	"github.com/devpilot-app/apns/internal/rendezvous"
 	"github.com/devpilot-app/apns/internal/stun"
 	"github.com/devpilot-app/apns/internal/ratelimit"
 	"github.com/devpilot-app/apns/internal/server"
@@ -192,6 +193,10 @@ func runServe(args []string) int {
 		directFeatures = append(directFeatures, "stun="+cfg.STUNPublicAddr)
 	}
 
+	// HTTP 直连会合：App 的 offer 走 REST 进来挂起，answer 经 daemon 的
+	// WS 回流时在同一响应里返回。Hub 与 Server 必须共用同一注册表。
+	rdv := rendezvous.New()
+
 	hub := wss.New(wss.Config{
 		Store:          st,
 		Logger:         logger,
@@ -200,6 +205,7 @@ func runServe(args []string) int {
 		Quota:          eng,
 		Now:            now,
 		DirectFeatures: directFeatures,
+		Rendezvous:     rdv,
 	})
 	// 防滥用:fail2ban 式封禁(BAN_ENABLED=false 或阈值为 0 关闭)+ 配对限流。
 	var bans *ratelimit.BanManager
@@ -228,6 +234,7 @@ func runServe(args []string) int {
 		TrustedProxyCount: cfg.TrustedProxyCount,
 		MetricsToken:      cfg.MetricsToken,
 		ProVerifier:       proVerifier,
+		Rendezvous:        rdv,
 	})
 	if err != nil {
 		logger.Error("failed to initialize server", "err", err)
