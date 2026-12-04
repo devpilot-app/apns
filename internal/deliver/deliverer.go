@@ -12,12 +12,16 @@
 //   - tool_* / session_started / session_ended：不单独发 alert；
 //   - Live Activity 按 (device, session) 1 秒节流、latest-wins（仅旧版 App 的
 //     会话卡路径）；
-//   - 审批范围推送（approval alert + 云审批 LA）默认豁免 UTC 日配额；
+//   - 日配额按「一次投递 = 1 单位」结算（pushBudget，2026-12-04 拍板）：
+//     审批起卡/alert 与 task_complete 计数；收场/会话结束推送无条件豁免
+//     （超限不能让已出锁屏的卡收不走，不变量 I4）；免费档每日首次触顶补发
+//     一条一次性提示（QuotaExhaustedNotice，Pro / 自建不发）；
 //   - 410 表示 token 失效，立即剪枝，不做重试。
 package deliver
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"sync"
@@ -52,6 +56,13 @@ const (
 	// 动作**。审批已终结，横幅上再留 Approve/Deny 就是让用户点一个撒谎的
 	// 按钮（旧实现沿用审批 category，Approved 通知展开仍可点）。
 	defaultResolvedCategory = "DEVPILOT_RESOLVED"
+	// defaultQuotaCategory 是日配额触顶提示的 category：空动作，点通知本体
+	// 打开 App → 付费墙。与审批 category 严格分开——提示没有审批语义，
+	// 绝不能带 Approve/Deny（不变量 I1/I2：它永不成审批面）。
+	defaultQuotaCategory = "DEVPILOT_QUOTA"
+	// quotaNoticeType 是超限提示 payload 的 type 键值。App 侧按它路由到
+	// 付费墙；不带 approval_id/event_id，旧 App 收到即无分支命中（安全忽略）。
+	quotaNoticeType = "quota_exhausted"
 	// alertMemoryTTL 是「这台设备收到过这条审批的 alert」记忆的保留期。
 	// 只需覆盖等待窗（最长 6h 的一半够用），过期条目在下次写入时顺带清理。
 	alertMemoryTTL = 2 * time.Hour
@@ -81,8 +92,17 @@ type Config struct {
 	// APNSResolvedCategory 是审批收场替换通知的 category（无动作按钮）；
 	// 空值回落 defaultResolvedCategory。见 categoryForResolved。
 	APNSResolvedCategory string
-	// QuotaExemptApprovalPushes 时审批范围推送豁免日配额(见 push())。
+	// QuotaExemptApprovalPushes 时审批范围推送（approval_required/alert +
+	// approval_closed）豁免日配额——v0.10 及之前的旧行为，2026-12-04 起默认
+	// 关闭（改按「一次投递 = 1 单位」计量，收场推送改为无条件豁免）；仅作
+	// 应急回滚开关保留（见 budgetFor）。
 	QuotaExemptApprovalPushes bool
+	// QuotaExhaustedNotice 时免费档日配额首次触顶发一条一次性提示通知
+	// （同 UTC 日至多 1 条；Pro / 无 alert token / 引擎缺席不发）。
+	QuotaExhaustedNotice bool
+	// APNSQuotaCategory 是超限提示通知的 category；空值回落 defaultQuotaCategory。
+	// App 侧注册空动作，点通知本体直达付费墙。
+	APNSQuotaCategory string
 }
 
 // Deliverer 实现 wss.Notifier。
@@ -141,18 +161,79 @@ func (d *Deliverer) NotifyResolved(ctx context.Context, device store.Device, env
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// 日配额按「一次投递 = 1 单位」结算：预算对象在入口构造一次，贯通本次
+	// 投递的全部推送腿（云审批卡 / alert / 本地 LA）——起卡 410/5xx 回落
+	// alert、旧版 App 的云卡+本地卡双腿都共用同一单位，至多扣 1 条。
+	tier := d.tierOf(env.DaemonID)
+	budget := d.budgetFor(env)
 	// 云审批卡先行（sendCloudActivity 返回是否对该设备出了卡面推送）：
 	// approval_required 且卡面已覆盖（起卡 / 旧版 App 的会话卡 update）时
 	// 跳过审批 alert——锁屏同时出现卡+通知纯属重复（2026-11-11 真机
 	// 反馈）。卡起不来（无 push-to-start token；APNs 未受理）时这里自然
 	// 回落通知层，审批可达性不依赖本次抑制。
-	cardPushed := d.sendCloudActivity(d.tierOf(env.DaemonID), device, env)
+	cardPushed := d.sendCloudActivity(tier, device, env, budget)
 	if device.APNSToken != "" &&
 		!(env.Type == wire.EventApprovalRequired && cardPushed) {
-		d.sendAlert(d.tierOf(env.DaemonID), device, env, originDeviceID)
+		d.sendAlert(tier, device, env, originDeviceID, budget)
 	}
 	// 没有 alert token 的设备仍可能注册了 Live Activity token。
-	d.sendLiveActivity(d.tierOf(env.DaemonID), device, env)
+	d.sendLiveActivity(tier, device, env, budget)
+}
+
+// pushBudget 是一次 NotifyResolved（一条事件 × 一台设备）的日配额裁决。
+// 节流闭包（sendSessionCard / sendLiveActivity）在 Throttler 协程上执行、
+// 与调用方并发，故需互斥锁。惰性结算：第一次真正要发 APNs 的推送才扣 1 个
+// 单位，同一次投递的后续推送共用；被拒后后续腿短路，指标/日志/超限提示
+// 只出一份。
+type pushBudget struct {
+	mu      sync.Mutex
+	exempt  bool // 整体豁免：收场/会话结束（无条件）、无引擎、或应急开关命中
+	granted bool // 已取得本日一个配额单位
+	denied  bool // 本次投递已被拒
+}
+
+// allow 结算本次推送的配额资格。firstDenial 仅在「本次投递第一次被拒」时
+// 为 true，调用方据此记一次指标、日志与超限提示。nil 预算（测试直调旧签名
+// 的路径）视为豁免。
+func (b *pushBudget) allow(eng *quota.Engine, tier store.Tier, daemonID string) (ok, firstDenial bool) {
+	if b == nil || b.exempt {
+		return true, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.granted {
+		return true, false
+	}
+	if b.denied {
+		return false, false
+	}
+	if eng.AllowPush(tier, daemonID) {
+		b.granted = true
+		return true, false
+	}
+	b.denied = true
+	return false, true
+}
+
+// budgetFor 判定整次投递是否豁免日配额，优先级：
+//  1. 收场范围（approval_closed / session_ended）**无条件豁免**——审批 end
+//     与残留卡安全网收场被配额哑掉等于锁屏僵尸卡（不变量 I4）；
+//  2. 无配额引擎（自建单用户）豁免；
+//  3. 应急开关 QuotaExemptApprovalPushes 命中审批范围（approval_required /
+//     approval_closed）豁免——v0.10 旧行为，默认已关闭；
+//  4. 其余（审批起卡/alert、task_complete、遥测 LA）按配额结算。日限额为
+//     0 的档位由 AllowPush 自身放行，无需在此预判。
+func (d *Deliverer) budgetFor(env wire.Envelope) *pushBudget {
+	b := &pushBudget{}
+	switch {
+	case closeScoped(env):
+		b.exempt = true
+	case d.cfg.Quota == nil:
+		b.exempt = true
+	case d.cfg.QuotaExemptApprovalPushes && approvalScoped(env):
+		b.exempt = true
+	}
+	return b
 }
 
 // tierOf 读取 daemon 档位；记录不存在（已注销级联）按 free——
@@ -193,7 +274,7 @@ func (d *Deliverer) categoryFor(env wire.Envelope) string {
 //
 // originDeviceID 非空 = 这条 approval_closed 由该设备的决策合成（见
 // NotifyResolved）；对其余事件无意义，传空即可。
-func (d *Deliverer) sendAlert(tier store.Tier, device store.Device, env wire.Envelope, originDeviceID string) {
+func (d *Deliverer) sendAlert(tier store.Tier, device store.Device, env wire.Envelope, originDeviceID string, b *pushBudget) {
 	now := d.now().Unix()
 	var (
 		payload    map[string]any
@@ -322,7 +403,7 @@ func (d *Deliverer) sendAlert(tier store.Tier, device store.Device, env wire.Env
 		return
 	}
 
-	res := d.push(tier, approvalPushKind, device.ID, env, apns.Request{
+	res := d.push(tier, approvalPushKind, device, env, b, apns.Request{
 		DeviceToken: device.APNSToken,
 		Environment: device.APNSEnv,
 		Topic:       d.cfg.Pusher.TopicFor(),
@@ -409,7 +490,7 @@ func closedBody(env wire.Envelope) string {
 }
 
 // sendLiveActivity 把事件转发到该设备当前会话的 LA token。
-func (d *Deliverer) sendLiveActivity(tier store.Tier, device store.Device, env wire.Envelope) {
+func (d *Deliverer) sendLiveActivity(tier store.Tier, device store.Device, env wire.Envelope, b *pushBudget) {
 	tokens, err := d.cfg.Store.LATokensForDaemon(env.DaemonID)
 	if err != nil {
 		d.log.Warn("failed to list Live Activity tokens", "daemon_id", env.DaemonID, "err", err)
@@ -435,7 +516,7 @@ func (d *Deliverer) sendLiveActivity(tier store.Tier, device store.Device, env w
 		token, session := tok.PushToken, tok.SessionID
 		key := device.ID + "/" + session
 		d.throttle.Do(key, func() {
-			res := d.push(tier, laPushKind, device.ID, env, apns.Request{
+			res := d.push(tier, laPushKind, device, env, b, apns.Request{
 				DeviceToken: token,
 				Environment: device.APNSEnv,
 				Topic:       d.cfg.Pusher.LiveActivityTopic(),
@@ -454,17 +535,20 @@ func (d *Deliverer) sendLiveActivity(tier store.Tier, device store.Device, env w
 	}
 }
 
-// push 发送一条 APNs 请求并记录指标。
-func (d *Deliverer) push(tier store.Tier, kind, deviceID string, env wire.Envelope, req apns.Request) apns.Result {
-	// 日配额闸在 APNs 发送之前：这是 APNs 成本唯一漏斗。被拒只计数，
-	// 不触碰 token；实时 WSS/inbox/resync 不受影响，App 前台仍可审批（fail-safe）。
-	// 审批范围推送默认豁免:LA 更新+替换推送会把免费档 10 条/日烧穿,审批不能被配额哑掉。
-	if d.cfg.Quota != nil &&
-		!(d.cfg.QuotaExemptApprovalPushes && approvalScoped(env)) &&
-		!d.cfg.Quota.AllowPush(tier, env.DaemonID) {
-		d.cfg.Metrics.IncQuotaRejected("push_" + kind)
-		d.log.Info("push blocked by daily quota", "kind", kind, "daemon_id", env.DaemonID,
-			"device_id", deviceID, "event_id", env.EventID)
+// push 发送一条 APNs 请求并记录指标。b 是本次投递的日配额预算（一次投递
+// = 1 单位，见 NotifyResolved / pushBudget）；被拒不触碰 token。
+func (d *Deliverer) push(tier store.Tier, kind string, device store.Device, env wire.Envelope, b *pushBudget, req apns.Request) apns.Result {
+	// 日配额闸在 APNs 发送之前：这是 APNs 成本唯一漏斗。豁免在 budgetFor
+	// 一次性判定（收场/会话结束无条件、无引擎、应急开关）；被拒只记一次
+	// 指标与日志，实时 HTTP/inbox/resync 不受影响，App 前台仍可审批（fail-safe）。
+	// 免费档首次触顶补发一条一次性提示（Pro / 自建不发）。
+	if ok, firstDenial := b.allow(d.cfg.Quota, tier, env.DaemonID); !ok {
+		if firstDenial {
+			d.cfg.Metrics.IncQuotaRejected("push_" + kind)
+			d.log.Info("push blocked by daily quota", "kind", kind, "daemon_id", env.DaemonID,
+				"device_id", device.ID, "event_id", env.EventID)
+			d.maybeNotifyQuotaExhausted(tier, device, env)
+		}
 		return apns.Result{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), pushTimeout)
@@ -474,17 +558,17 @@ func (d *Deliverer) push(tier store.Tier, kind, deviceID string, env wire.Envelo
 	switch {
 	case err != nil:
 		status = "error"
-		d.log.Warn("APNs push failed", "kind", kind, "device_id", deviceID,
+		d.log.Warn("APNs push failed", "kind", kind, "device_id", device.ID,
 			"event_id", env.EventID, "status", res.Status, "reason", res.Reason, "err", err)
 	case res.Skipped:
 		status = "skipped"
-		d.log.Debug("APNs push skipped (topic backoff)", "kind", kind, "device_id", deviceID, "event_id", env.EventID)
+		d.log.Debug("APNs push skipped (topic backoff)", "kind", kind, "device_id", device.ID, "event_id", env.EventID)
 	case !res.Accepted():
 		level := slog.LevelWarn
 		if res.Status == 400 || res.Status == 403 {
 			level = slog.LevelError
 		}
-		d.log.Log(context.Background(), level, "APNs rejected push", "kind", kind, "device_id", deviceID,
+		d.log.Log(context.Background(), level, "APNs rejected push", "kind", kind, "device_id", device.ID,
 			"event_id", env.EventID, "status", res.Status, "reason", res.Reason, "prune", res.Prune)
 	}
 	d.cfg.Metrics.IncPush(kind, status)
@@ -504,7 +588,7 @@ func (d *Deliverer) push(tier store.Tier, kind, deviceID string, env wire.Envelo
 //
 // 返回本次是否对该设备出了卡面推送（approval_required 的 start/update），
 // Notify 据此抑制同内容的审批 alert。
-func (d *Deliverer) sendCloudActivity(tier store.Tier, device store.Device, env wire.Envelope) bool {
+func (d *Deliverer) sendCloudActivity(tier store.Tier, device store.Device, env wire.Envelope, b *pushBudget) bool {
 	isEnd := env.Type == wire.EventApprovalClosed ||
 		env.Type == wire.EventTaskComplete || env.Type == wire.EventSessionEnded
 	if env.Type != wire.EventApprovalRequired && !isEnd {
@@ -528,9 +612,9 @@ func (d *Deliverer) sendCloudActivity(tier store.Tier, device store.Device, env 
 	if sessionToken == "" {
 		switch env.Type {
 		case wire.EventApprovalRequired:
-			return d.startApprovalCard(tier, device, env)
+			return d.startApprovalCard(tier, device, env, b)
 		case wire.EventApprovalClosed:
-			d.endApprovalCard(tier, device, env, nil)
+			d.endApprovalCard(tier, device, env, nil, b)
 		case wire.EventSessionEnded:
 			// 会话收场是安全网：残留的审批卡（审批已被 Ctrl-C 取消等）一并收走。
 			for i := range tokens {
@@ -538,12 +622,12 @@ func (d *Deliverer) sendCloudActivity(tier store.Tier, device store.Device, env 
 				if tok.ApprovalID == "" || tok.DeviceID != device.ID || tok.SessionID != env.SessionID {
 					continue
 				}
-				d.endApprovalCard(tier, device, env, tok)
+				d.endApprovalCard(tier, device, env, tok, b)
 			}
 		}
 		return false
 	}
-	return d.sendSessionCard(tier, device, env, sessionToken)
+	return d.sendSessionCard(tier, device, env, sessionToken, b)
 }
 
 // startApprovalCard 为一条审批起它自己的卡（push-to-start），同步等 APNs
@@ -551,12 +635,12 @@ func (d *Deliverer) sendCloudActivity(tier store.Tier, device store.Device, env 
 // push-to-start token / 410 / 传输失败）= 回落 alert。出卡裁决不再经过节流
 // 闭包——旧实现调用方只等 Throttle+100ms，APNs 稍慢就判「没出卡」，alert
 // 照发而卡也在路上，同一审批卡+通知双份。
-func (d *Deliverer) startApprovalCard(tier store.Tier, device store.Device, env wire.Envelope) bool {
+func (d *Deliverer) startApprovalCard(tier store.Tier, device store.Device, env wire.Envelope, b *pushBudget) bool {
 	if device.PushToStartToken == "" {
 		return false
 	}
 	now := d.now().Unix()
-	res := d.push(tier, cloudLAPushKind, device.ID, env, apns.Request{
+	res := d.push(tier, cloudLAPushKind, device, env, b, apns.Request{
 		DeviceToken: device.PushToStartToken,
 		Environment: device.APNSEnv,
 		Topic:       d.cfg.Pusher.LiveActivityTopic(),
@@ -586,7 +670,7 @@ func (d *Deliverer) startApprovalCard(tier store.Tier, device store.Device, env 
 // （/v1/la-tokens 带 approval_id）；没上报就无卡可收——relay 侧的迟到 token
 // 补发（hub.retroactiveEndIfClosed）与 App 侧对账先后兜底。发完即剪：审批已
 // 终结，这条 token 不再有用途；仅传输类失败保留，留给 cleanup 的 TTL。
-func (d *Deliverer) endApprovalCard(tier store.Tier, device store.Device, env wire.Envelope, tok *store.LAToken) {
+func (d *Deliverer) endApprovalCard(tier store.Tier, device store.Device, env wire.Envelope, tok *store.LAToken, b *pushBudget) {
 	if tok == nil {
 		found, ok, err := d.cfg.Store.LATokenForApproval(device.ID, env.ApprovalID)
 		if err != nil {
@@ -603,7 +687,7 @@ func (d *Deliverer) endApprovalCard(tier store.Tier, device store.Device, env wi
 		tok = &found
 	}
 	now := d.now().Unix()
-	res := d.push(tier, cloudLAPushKind, device.ID, env, apns.Request{
+	res := d.push(tier, cloudLAPushKind, device, env, b, apns.Request{
 		DeviceToken: tok.PushToken,
 		Environment: device.APNSEnv,
 		Topic:       d.cfg.Pusher.LiveActivityTopic(),
@@ -613,7 +697,8 @@ func (d *Deliverer) endApprovalCard(tier store.Tier, device store.Device, env wi
 		Payload:     wire.CloudApprovalPushFor(env, now, false),
 	})
 	if res.Status == 0 {
-		// Status 0 = 没发出去（传输失败/配额拦截），不剪 token。
+		// Status 0 = 没发出去（传输失败；收场推送已在 budgetFor 无条件豁免，
+		// 理论上不会被配额拦——此分支留作安全网），不剪 token。
 		d.log.Warn("approval card end not delivered; token kept",
 			"device_id", device.ID, "approval_id", tok.ApprovalID, "reason", env.Payload.StatusText)
 		return
@@ -630,7 +715,7 @@ func (d *Deliverer) endApprovalCard(tier store.Tier, device store.Device, env wi
 // sendSessionCard 是旧版 App（上报会话级 token）的会话卡路径，行为与重构前
 // 一致：会话 token 发 update/end，节流 latest-wins，close 时把卡面分流给同
 // 会话下一条待决。sessionToken 由 sendCloudActivity 查好传入（非空）。
-func (d *Deliverer) sendSessionCard(tier store.Tier, device store.Device, env wire.Envelope, sessionToken string) bool {
+func (d *Deliverer) sendSessionCard(tier store.Tier, device store.Device, env wire.Envelope, sessionToken string, b *pushBudget) bool {
 	now := d.now().Unix()
 	priority := 5
 	if env.Type == wire.EventApprovalRequired {
@@ -692,7 +777,7 @@ func (d *Deliverer) sendSessionCard(tier store.Tier, device store.Device, env wi
 		verdict := false
 		d.throttle.Do(key, func() {
 			defer func() { surfacedCh <- verdict }()
-			res := d.push(tier, cloudLAPushKind, device.ID, env, apns.Request{
+			res := d.push(tier, cloudLAPushKind, device, env, b, apns.Request{
 				DeviceToken: token,
 				Environment: device.APNSEnv,
 				Topic:       d.cfg.Pusher.LiveActivityTopic(),
@@ -722,7 +807,7 @@ func (d *Deliverer) sendSessionCard(tier store.Tier, device store.Device, env wi
 			if faceEnv.Type != wire.EventApprovalRequired || device.PushToStartToken == "" {
 				return
 			}
-			startRes := d.push(tier, cloudLAPushKind, device.ID, env, apns.Request{
+			startRes := d.push(tier, cloudLAPushKind, device, env, b, apns.Request{
 				DeviceToken: device.PushToStartToken,
 				Environment: device.APNSEnv,
 				Topic:       d.cfg.Pusher.LiveActivityTopic(),
@@ -754,9 +839,92 @@ func (d *Deliverer) sendSessionCard(tier store.Tier, device store.Device, env wi
 	return false
 }
 
-// approvalScoped 判定审批范围事件(alert 替换 + LA 驱动都豁免日配额的集合)。
+// approvalScoped 判定审批范围事件（approval_required / approval_closed）：
+// 仅作应急开关 QuotaExemptApprovalPushes 的豁免集合（v0.10 旧行为）。
 func approvalScoped(env wire.Envelope) bool {
 	return env.Type == wire.EventApprovalRequired || env.Type == wire.EventApprovalClosed
+}
+
+// closeScoped 判定收场范围事件：approval_closed（审批卡的 end / 替换通知）
+// 与 session_ended（残留审批卡的安全网收场）。这一范围**无条件免计日配额**
+// ——超限不能让已出锁屏的卡收不走（僵尸卡，不变量 I4），也不能挡住过期
+// 审批的「Missed approval」提醒。
+func closeScoped(env wire.Envelope) bool {
+	return env.Type == wire.EventApprovalClosed || env.Type == wire.EventSessionEnded
+}
+
+// categoryForQuota 返回超限提示通知的 category（配置优先，回落默认串）。
+func (d *Deliverer) categoryForQuota() string {
+	if c := d.cfg.APNSQuotaCategory; c != "" {
+		return c
+	}
+	return defaultQuotaCategory
+}
+
+// maybeNotifyQuotaExhausted 免费档日配额首次触顶时给该设备发一条一次性提示：
+// 用户不打开 App 也知道推送为何停了（点击直达付费墙）。名额按 daemon 认领
+// （同 UTC 日仅一条，跨日自动复位）；发送不经 push()——提示本身不占配额、
+// 不递归。410 剪 alert token 并释放名额（换机重报后可再提示）；传输失败
+// 释放名额让同日后续补发。载荷不带 approval_id/event_id，且 category 无
+// 动作按钮——它永不成审批面（不变量 I1/I2）。
+func (d *Deliverer) maybeNotifyQuotaExhausted(tier store.Tier, device store.Device, env wire.Envelope) {
+	if !d.cfg.QuotaExhaustedNotice || d.cfg.Quota == nil || tier == store.TierPro {
+		return
+	}
+	if device.APNSToken == "" {
+		// 无 alert token 的设备收不到提示：不认领名额，留给有 token 的设备。
+		return
+	}
+	if !d.cfg.Quota.ClaimExhaustedNotice(env.DaemonID) {
+		return
+	}
+	_, limit, resetAt := d.cfg.Quota.PushUsage(tier, env.DaemonID)
+	now := d.now()
+	payload := map[string]any{
+		"aps": map[string]any{
+			"alert": map[string]string{
+				"title": "Daily push limit reached",
+				"body": fmt.Sprintf("You've used today's %d free pushes. Approvals will reach this phone again at midnight UTC. Tap to upgrade to Pro.", limit),
+			},
+			"sound":     "default",
+			"thread-id": "quota",
+			"category":  d.categoryForQuota(),
+		},
+		"type":      quotaNoticeType,
+		"daemon_id": env.DaemonID,
+		"limit":     limit,
+		"reset_at":  resetAt,
+		"ts":        now.Unix(),
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), pushTimeout)
+	defer cancel()
+	res, err := d.cfg.Pusher.Send(ctx, apns.Request{
+		DeviceToken: device.APNSToken,
+		Environment: device.APNSEnv,
+		Topic:       d.cfg.Pusher.TopicFor(),
+		PushType:    "alert",
+		Priority:    10,
+		Expiration:  resetAt,
+		// collapse-id 带当日 UTC day：同日重复（引擎重启后名额内存态丢失）
+		// 在设备侧仍折叠为一条。
+		CollapseID: fmt.Sprintf("quota-%d", now.UTC().Unix()/86400),
+		Payload:    payload,
+	})
+	status := strconv.Itoa(res.Status)
+	switch {
+	case err != nil:
+		status = "error"
+		d.log.Warn("quota exhausted notice failed", "device_id", device.ID, "err", err)
+		d.cfg.Quota.ReleaseExhaustedNotice(env.DaemonID)
+	case res.Prune:
+		// alert token 已失效：剪枝（与其他 alert 同责）并释放名额——设备重报
+		// token 后同日仍可补提示。
+		if err := d.cfg.Store.ClearDeviceAPNSToken(device.ID); err != nil {
+			d.log.Warn("failed to clear stale device token", "device_id", device.ID, "err", err)
+		}
+		d.cfg.Quota.ReleaseExhaustedNotice(env.DaemonID)
+	}
+	d.cfg.Metrics.IncPush("quota_notice", status)
 }
 
 // ---------- 节流 ----------

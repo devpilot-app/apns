@@ -54,14 +54,16 @@ Defaults target "one relay serving many users"; a self-hosted single-user setup 
 | Dimension | Default | Env vars | Meaning |
 |---|---|---|---|
 | Event rate | free 10/60s, pro 60/60s | `RATE_EVENT_FREE/PRO`, `RATE_EVENT_WINDOW_SECONDS` | per-daemon token bucket; over-limit returns `AckRejected` (daemon drops terminally, no retry storm) |
-| Daily push quota | free 10/day, pro 3000/day | `QUOTA_DAILY_FREE/PRO` | per-daemon UTC calendar day; only gates APNs pushes; WSS realtime / inbox / resync are unaffected |
-| Approval exemption | on | `QUOTA_EXEMPT_APPROVALS` | `approval_required/task_complete` bypass the rate gate but **not** the daily quota |
+| Daily push quota | free 10/day, pro 3000/day | `QUOTA_DAILY_FREE/PRO` | per-daemon UTC calendar day; only gates APNs pushes; one delivery (event × device) = 1 unit — a card start plus its fallback alert share a unit; close/session-ended pushes are always exempt, so shown cards can always be dismissed; realtime / inbox / resync are unaffected |
+| Exhausted notice | on | `QUOTA_EXHAUSTED_NOTICE`, `APNS_QUOTA_CATEGORY` | free tier gets one action-less heads-up push the first day the quota is hit (tap → upgrade); pro and self-hosted never see it |
+| Approval exemption (legacy) | off | `QUOTA_EXEMPT_APPROVAL_PUSHES` | v0.10 behavior kept as an emergency kill-switch: 1 exempts all approval-scope pushes from the daily quota |
+| Approval rate exemption | on | `QUOTA_EXEMPT_APPROVALS` | `approval_required/task_complete/approval_closed` bypass the rate gate |
 | Pairing rate limit | 15/10 per minute per IP | `PAIR_SESSION_LIMIT/PAIR_ATTEMPT_LIMIT` | fixed window |
 | IP ban | 100 4xx·5xx / 5min → ban 24h | `BAN_THRESHOLD/WINDOW_SECONDS/TTL_SECONDS`, `BAN_ENABLED` | fail2ban style; whole IPv4 address, IPv6 /64 aggregation; loopback exempt |
 | Identity TTL | 0 (disabled) | `DAEMON_TTL_DAYS/DEVICE_TTL_DAYS` | daemons that have not connected within TTL are cascade-unregistered; kept at 0 for launch, enable once stable |
 | /metrics | public | `METRICS_TOKEN` | Bearer required when non-empty; Caddy adds a 404 fallback on top |
 
-The tier (`free|pro`) is submitted by the app at pairing time; it is client-asserted today, with receipt-level verification planned for a later round.
+The tier (`free|pro`) is submitted by the app at pairing time; official deployments set `ENFORCE_PRO_TIER=1` so a pro claim must carry an Apple-signed StoreKit 2 transaction JWS (verified server-side), while self-hosted relays keep the client-asserted passthrough. `GET /v1/pending` carries an additive `quota` snapshot (`used`/`limit`/`reset_at`) when the daily gate is on.
 
 ## Development & testing
 

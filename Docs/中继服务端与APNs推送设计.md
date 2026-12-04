@@ -251,7 +251,7 @@ la_tokens  key=device_hash+"/"+session_id  value={push_token, updated_at}       
 | `APNS_CATEGORY` | `DEVPILOT_APPROVAL` | 审批 category(拼写修正)。**存量 App 只注册旧串 `DEVPLOT_APPROVAL`,App 新版铺开前部署侧显式设旧值**,铺开后删行回归默认 |
 | `APNS_QUESTION_CATEGORY` | `DEVPILOT_QUESTION` | 问题类(`payload.tool_name == "AskUserQuestion"`)通知 category:App 侧注册为**空动作**,点通知本体直达收件箱对应卡。**不要设成审批串**——审批串带 Approve/Deny 快捷钮,问题没有 yes/no 语义,误点就是替用户放行;存量 App 不认该串时 iOS 也不展示任何自定义动作,降级天然安全 |
 | `APNS_RESOLVED_CATEGORY` | `DEVPILOT_RESOLVED` | 审批收场「替换通知」的 category,**不带动作**:审批已终结,横幅上再留 Approve/Deny 就是让用户点一个撒谎的按钮。存量 App 不认该串时 iOS 不展示任何自定义动作,降级同样安全 |
-| `QUOTA_EXEMPT_APPROVAL_PUSHES` | `1` | 审批范围推送(approval alert + 云审批 LA)豁免 UTC 日配额——免费档 10 条/日会被 LA 更新烧穿,旗舰功能不能被配额哑掉;遥测 LA 仍计数 |
+| `QUOTA_EXEMPT_APPROVAL_PUSHES` | `0`(v0.11 起;v0.3–v0.10 为 `1`) | **应急回滚开关**:置 1 时审批范围推送(approval alert + 云审批 LA)整体豁免 UTC 日配额。2026-12-04 起日配额改按「一次投递 = 1 单位」计量(见 §19),审批不再整体逃逸 |
 
 速率闸豁免集追加 `approval_closed`(终态广播不能被饿死)。
 
@@ -427,3 +427,73 @@ Role）与对应向量；ResyncResult/decision/ack/event/p2p_signal 保留。
 App 事件面 = APNs（起卡/横幅）+ 前台对账轮询；决策 REST 单路。
 已知取舍：HTTP daemon 离线检测最坏 ~30s（挂起窗 + 宽限），停 hook 后直连
 的「离线」判定比 WS 时代慢。
+
+## 19. 日配额计量与超限提示(2026-12-04 定型,v0.11)
+
+> 背景:2026-12-04 排查发现免费档 10 条/日名存实亡——`QUOTA_EXEMPT_APPROVAL_PUSHES=1`
+> (代码默认也是 true)把审批 alert + 云审批 LA 全部豁免,而 hook 又已在 gateway
+> 出口停报三类遥测(§18.4),线上实际只剩 task_complete 在扣配额。直接关豁免会
+> 引入两个回归:① 起卡 + 收卡两次 push 各扣 1 条,10 条只够 5 次审批;② 第 10 条
+> 用来起卡后,收场 end 推送撞第 11 条被拦 = 锁屏僵尸卡(不变量 I4)。本节是
+> 三项拍板的落地:审批计入 10 条 + 超限提示 + 文案对齐 3,000/day。
+
+### 19.1 计量口径:一次投递 = 1 单位
+
+计量单位从「每条 APNs 请求」改为「一次投递(event × device)」。`Deliverer.NotifyResolved`
+入口构造 `pushBudget`(互斥保护,节流闭包在别的 goroutine 上执行),贯通本次投递的
+全部推送腿(云审批卡 / alert / 遗留 LA):**第一次真正发往 APNs 的推送**结算 1 个
+单位,同一次投递的后续推送共用;被拒后后续腿短路,指标/日志/提示只出一份。
+
+| 场景 | 旧行为(v0.10) | 新行为(v0.11) |
+|---|---|---|
+| 起卡被配额拦 → 回落 alert | 再撞一次闸,拒绝指标 ×2 | 一次拒绝,回落短路 |
+| 起卡扣掉第 10 条 → APNs 410 → 回落 alert | 撞第 11 条被拦,**无卡无通知**(I1 破) | 回落 ride 已扣单位,alert 送达 |
+| task_complete:alert + 云 end + 遗留 LA | 最多扣 3 条 | 扣 1 条 |
+| 多设备 daemon | — | 每台设备各扣 1 单位(与「用户收到的条数」口径一致) |
+
+### 19.2 豁免判定(budgetFor 优先级)
+
+1. **收场范围无条件豁免**:`approval_closed`(审批卡 end / 替换通知)与
+   `session_ended`(残留卡安全网收场)永不计数、永不拦截——超限不能让已出
+   锁屏的卡收不走(不变量 I4),也不能挡住 expired 的「Missed approval」提醒。
+   注意 v0.10 的豁免集只含 approval_required/closed,session_ended 当时**在扣
+   配额**——本版修正。
+2. 无配额引擎(自建单用户)豁免。
+3. 应急开关 `QUOTA_EXEMPT_APPROVAL_PUSHES=1` 时 `approvalScoped`
+   (approval_required/closed)豁免——v0.10 旧行为,默认已关。
+4. 其余(approval_required 起卡/alert、task_complete、遥测 LA)按配额结算;
+   日限额 0 由 `AllowPush` 自身放行。
+
+### 19.3 超限提示(QUOTA_EXHAUSTED_NOTICE,默认开)
+
+免费档 daemon 同 UTC 日首次触顶时,对该设备发一条一次性 alert 提示:
+标题 `Daily push limit reached`,正文说明免费额度与 UTC 零点恢复时间,点击直达
+App 付费墙。规格:
+
+- 名额按 daemon 认领(`quota.Engine.ClaimExhaustedNotice`,同日仅一次,跨日自动
+  复位);传输失败/410 剪 token 时 `ReleaseExhaustedNotice` 释放,同日可补发;
+- 发送不经 `push()`——提示不占配额、不递归;collapse-id `quota-<utc_day>`
+  (引擎重启后设备侧同日仍折叠);category `DEVPILOT_QUOTA`(空动作,可
+  `APNS_QUOTA_CATEGORY` 覆盖);
+- **载荷不带 approval_id / event_id**,且无打断级别——它永不成审批面
+  (不变量 I1/I2);旧 App 收到即无分支命中,安全忽略;
+- Pro / 无 alert token / 自建(limit=0 或无引擎)不发。
+
+### 19.4 配额快照(加性字段)
+
+`GET /v1/pending` 的 `ResyncResult` 新增 `quota: {used, limit, reset_at}`
+(`omitempty`):配额引擎在场且该 daemon 档位日闸开启时附带,App 据此展示当日
+用量/触顶与升级入口;自建(无引擎或 limit=0)整个字段缺席,客户端零感知。
+契约向量 `pkg/wire/testdata/vectors/resync_result_quota.json`(与 iOS
+`TestsApp/Fixtures/Wire/` 逐字节同步);旧 `resync_result.json` 验证无该字段
+的兼容解码。
+
+### 19.5 部署注意
+
+- 存量部署 `.env` 若仍钉 `QUOTA_EXEMPT_APPROVAL_PUSHES=1`,改 0(或删行)必须与
+  镜像升 0.11 **同一次 `docker compose up -d`**——先改 env 后升镜像会让旧二进制
+  按 v0.10 语义给 session_ended 计数(v0.10 豁免集没有它,瞬态 I4 风险)。
+- 回滚旋钮:`QUOTA_EXEMPT_APPROVAL_PUSHES=1`(恢复审批全免)或
+  `QUOTA_EXHAUSTED_NOTICE=0`(仅静音提示)。
+- 新 App / 旧 relay 混跑安全:旧 relay 不回 quota 字段,新 App 静默不展示;
+  旧 App / 新 relay 混跑安全:quota 字段与 DEVPILOT_QUOTA category 被忽略。

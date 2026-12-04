@@ -157,7 +157,9 @@ func runServe(args []string) int {
 	})
 	logger.Info("quota settings", "rate_free", cfg.RateEventFree, "rate_pro", cfg.RateEventPro,
 		"window", cfg.RateEventWindow.String(), "daily_free", cfg.QuotaDailyFree,
-		"daily_pro", cfg.QuotaDailyPro, "exempt_approvals", cfg.QuotaExemptApprovals)
+		"daily_pro", cfg.QuotaDailyPro, "exempt_approvals", cfg.QuotaExemptApprovals,
+		"exempt_approval_pushes", cfg.QuotaExemptApprovalPushes,
+		"quota_exhausted_notice", cfg.QuotaExhaustedNotice)
 
 	// P4：APNs 投递。未配置凭据时降级为仅 WSS（App 在线仍可用）。
 	var (
@@ -183,6 +185,8 @@ func runServe(args []string) int {
 			APNSCategory: cfg.APNSCategory, APNSQuestionCategory: cfg.APNSQuestionCategory,
 			APNSResolvedCategory:      cfg.APNSResolvedCategory,
 			QuotaExemptApprovalPushes: cfg.QuotaExemptApprovalPushes,
+			QuotaExhaustedNotice:      cfg.QuotaExhaustedNotice,
+			APNSQuotaCategory:         cfg.APNSQuotaCategory,
 		})
 		apnsOK = client.Healthy
 		logger.Info("APNs enabled", "mock", cfg.APNSMock, "environment", cfg.APNSEnvironment)
@@ -234,6 +238,7 @@ func runServe(args []string) int {
 		Store: st, Approval: engine, Links: links, Metrics: m, Logger: logger,
 		PublicBaseURL: cfg.PublicBaseURL, Now: now, Ready: ready,
 		Features:          directFeatures,
+		Quota:             eng,
 		PairLimiter:       ratelimit.New(cfg.PairSessionLimit, time.Minute, now),
 		AttemptLimiter:    ratelimit.New(cfg.PairAttemptLimit, time.Minute, now),
 		Bans:              bans,

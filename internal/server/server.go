@@ -25,6 +25,7 @@ import (
 	"github.com/devpilot-app/apns/internal/metrics"
 	"github.com/devpilot-app/apns/internal/pairing"
 	"github.com/devpilot-app/apns/internal/proentitlement"
+	"github.com/devpilot-app/apns/internal/quota"
 	"github.com/devpilot-app/apns/internal/ratelimit"
 	"github.com/devpilot-app/apns/internal/rendezvous"
 	"github.com/devpilot-app/apns/internal/store"
@@ -98,6 +99,9 @@ type Config struct {
 	// RendezvousTimeout 是会合请求挂起等待 answer 的时长;0 时 New 补默认。
 	// 12s < 客户端 URLSession 超时(15s),保证 relay 先于客户端收敛。
 	RendezvousTimeout time.Duration
+	// Quota 是托管多租户配额引擎;非 nil 时 GET /v1/pending 附带日配额快照
+	// （ResyncResult.Quota，加性字段；自建单用户不传 → 快照缺席）。
+	Quota *quota.Engine
 	// WaitTimeout 是 daemon 长轮询的挂起窗上限;0 时 New 补默认 25s
 	// (低于常规 NAT/载运商 ~30s 空闲超时,客户端超时另留余量)。
 	WaitTimeout time.Duration
@@ -489,6 +493,15 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 	}
 	if next > 0 {
 		result.NextCursor = strconv.FormatInt(next, 10)
+	}
+	// 日配额快照（加性字段）：App 据此展示当日用量/触顶与升级入口。自建
+	// 部署不传引擎、或日闸关闭（limit<=0）时整个字段缺席——客户端零感知。
+	if s.cfg.Quota != nil {
+		if daemon, err := s.cfg.Store.Daemon(device.DaemonID); err == nil {
+			if used, limit, resetAt := s.cfg.Quota.PushUsage(daemon.Tier, device.DaemonID); limit > 0 {
+				result.Quota = &wire.PushQuota{Used: used, Limit: limit, ResetAt: resetAt}
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, result)
 }

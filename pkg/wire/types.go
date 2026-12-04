@@ -250,6 +250,17 @@ type Ack struct {
 	TS         int64     `json:"ts"`
 }
 
+// PushQuota 是 GET /v1/pending 附带的日配额快照（加性字段，旧 App/hook 忽略）。
+// 供 App 展示当日用量/触顶状态与升级入口；自建部署（日闸关闭）整个字段缺席。
+type PushQuota struct {
+	// Used 是当日（UTC 日历日）已消耗的推送数。
+	Used int64 `json:"used"`
+	// Limit 是 daemon 档位的日推送上限（free 10 / pro 3000）。
+	Limit int64 `json:"limit"`
+	// ResetAt 是下一次 UTC 零点（Unix 秒），配额届时归零。
+	ResetAt int64 `json:"reset_at"`
+}
+
 // ResyncResult 是 relay 返回的未完成审批与收件箱增量。
 type ResyncResult struct {
 	V          int        `json:"v"`
@@ -259,7 +270,9 @@ type ResyncResult struct {
 	Pending    []Envelope `json:"pending,omitempty"`
 	Events     []Envelope `json:"events,omitempty"`
 	NextCursor string     `json:"next_cursor,omitempty"`
-	TS         int64      `json:"ts"`
+	// Quota 是日配额快照（加性，v0.11+）；日闸关闭时缺席。
+	Quota *PushQuota `json:"quota,omitempty"`
+	TS    int64      `json:"ts"`
 }
 
 // MaxP2PSignalBody 是 p2p_signal Body 的长度上限。候选清单量级极小

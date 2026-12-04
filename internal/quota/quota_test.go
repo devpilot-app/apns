@@ -187,3 +187,107 @@ func TestPruneStaleStates(t *testing.T) {
 		t.Fatal("今日活跃状态不应被清理")
 	}
 }
+
+// TestPushUsageReadOnlyAndDayRollover PushUsage 只读返回当日用量/限额/复位点:
+// 不创建状态、跨 UTC 零点归零、limit<=0 时按关闭上报。
+func TestPushUsageReadOnlyAndDayRollover(t *testing.T) {
+	e, clk := newEngine(t, nil) // free 5 / pro 10
+	// 未活跃 daemon:只读查询,不得插状态。
+	used, limit, resetAt := e.PushUsage(store.TierFree, daemonID)
+	if used != 0 || limit != 5 {
+		t.Fatalf("初始用量 = %d/%d, want 0/5", used, limit)
+	}
+	e.mu.Lock()
+	_, created := e.states[daemonID]
+	e.mu.Unlock()
+	if created {
+		t.Fatal("PushUsage 只读,不得创建 daemon 状态")
+	}
+	today := clk.Now().UTC().Unix() / 86400
+	if resetAt != (today+1)*86400 {
+		t.Fatalf("resetAt = %d, want 下一个 UTC 零点 %d", resetAt, (today+1)*86400)
+	}
+	// 消耗 3 次 → 用量 3;pro 档限额 10。
+	for range 3 {
+		e.AllowPush(store.TierFree, daemonID)
+	}
+	used, limit, _ = e.PushUsage(store.TierFree, daemonID)
+	if used != 3 || limit != 5 {
+		t.Fatalf("free 用量 = %d/%d, want 3/5", used, limit)
+	}
+	if _, limit, _ = e.PushUsage(store.TierPro, daemonID); limit != 10 {
+		t.Fatalf("pro 限额 = %d, want 10", limit)
+	}
+	// 跨日归零。
+	now := clk.Now()
+	nextMidnight := now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	clk.Advance(nextMidnight.Sub(now))
+	if used, _, _ = e.PushUsage(store.TierFree, daemonID); used != 0 {
+		t.Fatalf("跨日用量 = %d, want 0", used)
+	}
+}
+
+// TestPushUsageLimitZero 日闸关闭(limit<=0)时 limit 按配置原样返回,调用方
+// (server)据此省略 quota 快照。
+func TestPushUsageLimitZero(t *testing.T) {
+	e, _ := newEngine(t, func(c *Config) { c.QuotaDailyFree, c.QuotaDailyPro = 0, 0 })
+	used, limit, _ := e.PushUsage(store.TierFree, daemonID)
+	if used != 0 || limit != 0 {
+		t.Fatalf("关闭态 = %d/%d, want 0/0", used, limit)
+	}
+}
+
+// TestClaimExhaustedNoticeOncePerUTCDay 超限提示名额:同 UTC 日仅首次 true,
+// Release 后可再认领,跨日自动复位。
+func TestClaimExhaustedNoticeOncePerUTCDay(t *testing.T) {
+	e, clk := newEngine(t, nil)
+	if !e.ClaimExhaustedNotice(daemonID) {
+		t.Fatal("首次认领应成功")
+	}
+	if e.ClaimExhaustedNotice(daemonID) {
+		t.Fatal("同日第二次认领应失败")
+	}
+	e.ReleaseExhaustedNotice(daemonID)
+	if !e.ClaimExhaustedNotice(daemonID) {
+		t.Fatal("释放后应可重新认领")
+	}
+	// 跨 UTC 零点:名额随日复位。
+	now := clk.Now()
+	nextMidnight := now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	clk.Advance(nextMidnight.Sub(now))
+	if !e.ClaimExhaustedNotice(daemonID) {
+		t.Fatal("跨日后应重新可认领")
+	}
+	// 不同 daemon 互不影响。
+	if !e.ClaimExhaustedNotice("dd_other000000000000000000000000") {
+		t.Fatal("其他 daemon 应有独立名额")
+	}
+}
+
+// TestAllowPushConcurrentExactlyLimit 并发扣减不超额(-race 下验证互斥)。
+func TestAllowPushConcurrentExactlyLimit(t *testing.T) {
+	e, _ := newEngine(t, func(c *Config) { c.QuotaDailyFree = 10 })
+	const workers = 50
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	granted := 0
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if e.AllowPush(store.TierFree, daemonID) {
+				mu.Lock()
+				granted++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if granted != 10 {
+		t.Fatalf("并发放行 = %d, want 恰好 10", granted)
+	}
+	used, _, _ := e.PushUsage(store.TierFree, daemonID)
+	if used != 10 {
+		t.Fatalf("PushUsage = %d, want 10", used)
+	}
+}

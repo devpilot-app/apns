@@ -646,3 +646,29 @@ func TestP2PSignalValidate(t *testing.T) {
 		t.Fatalf("body altered: %s", sig.Body)
 	}
 }
+
+// TestResyncResultQuotaOmitEmpty quota 快照的加性语义:nil 时字段整个缺席
+// (旧 App/hook 解码零感知);非 nil 时三字段齐全。
+func TestResyncResultQuotaOmitEmpty(t *testing.T) {
+	without, err := json.Marshal(ResyncResult{
+		V: Version, Kind: KindResyncResult, MsgID: "m", TS: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(without), `"quota"`) {
+		t.Fatalf("nil quota 不得出现在载荷: %s", without)
+	}
+	with, err := json.Marshal(ResyncResult{
+		V: Version, Kind: KindResyncResult, MsgID: "m", TS: 1,
+		Quota: &PushQuota{Used: 10, Limit: 10, ResetAt: 1760832000},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{`"quota"`, `"used":10`, `"limit":10`, `"reset_at":1760832000`} {
+		if !strings.Contains(string(with), key) {
+			t.Fatalf("载荷缺 %s: %s", key, with)
+		}
+	}
+}

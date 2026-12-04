@@ -87,6 +87,7 @@ func newTestEnvOpts(t *testing.T, o testEnvOpts) *testEnv {
 	srv, err := New(Config{
 		Store: st, Approval: engine, Links: links, Metrics: m,
 		Features: o.DirectFeatures,
+		Quota:    o.Quota,
 		Bans: o.Bans, TrustedProxyCount: o.TrustedProxyCount, MetricsToken: o.MetricsToken,
 		ProVerifier: o.ProVerifier, Rendezvous: rdv, RendezvousTimeout: o.RendezvousTimeout,
 		WaitTimeout: o.WaitTimeout,

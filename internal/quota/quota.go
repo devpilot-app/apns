@@ -1,7 +1,10 @@
 // Package quota 提供按 daemon 的双层配额:令牌桶事件速率 + UTC 日历日推送配额。
 //
 // 锚点:事件速率对齐 moshi(free 10/60s、Pro 60/60s),日配额 2026-11-05 成本收敛为
-// free 10/天、Pro 3000/天(原对齐 ntfy 500/5000;官方部署以 env 为准)。纯内存态,重启即清——配额是防滥用软约束,
+// free 10/天、Pro 3000/天(原对齐 ntfy 500/5000;官方部署以 env 为准)。日配额计量
+// 口径(2026-12-04 拍板):一次投递 = 1 单位(deliverer 的 pushBudget 结算),
+// 审批起卡/alert 与 task_complete 计数,收场/会话结束推送免计——超限不能让
+// 已出锁屏的卡收不走。纯内存态,重启即清——配额是防滥用软约束,
 // 不值得为此引入持久化与恢复语义。任何阈值为 0(或窗口为 0)表示对应闸门关闭。
 package quota
 
@@ -41,6 +44,9 @@ type daily struct {
 type daemonState struct {
 	rate bucket
 	day  daily
+	// noticed 是已发「日配额触顶提示」的 UTC day(0 = 今日未发)。Claim/
+	// ReleaseExhaustedNotice 维护;与 day 同用一套 prune 语义,跨日自然失效。
+	noticed int64
 }
 
 // Engine 是并发安全的配额引擎,以 daemonID 为 key。
@@ -104,6 +110,51 @@ func (e *Engine) limits(tier store.Tier) (rate int, day int64) {
 		return e.cfg.RateEventPro, e.cfg.QuotaDailyPro
 	}
 	return e.cfg.RateEventFree, e.cfg.QuotaDailyFree
+}
+
+// PushUsage 只读返回 daemon 当日推送用量与档位限额(GET /v1/pending 的
+// quota 快照)。绝不创建状态:未活跃或已跨日的 daemon 用量按 0 报。
+// limit<=0 表示该档位日闸关闭,调用方应省略快照。resetAt 是下一次 UTC
+// 零点(Unix 秒)。
+func (e *Engine) PushUsage(tier store.Tier, daemonID string) (used, limit, resetAt int64) {
+	_, limit = e.limits(tier)
+	today := e.now().UTC().Unix() / 86400
+	resetAt = (today + 1) * 86400
+	if limit <= 0 {
+		return 0, limit, resetAt
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st, ok := e.states[daemonID]
+	if !ok || st.day.day != today {
+		return 0, limit, resetAt
+	}
+	return st.day.count, limit, resetAt
+}
+
+// ClaimExhaustedNotice 认领「本日超限提示」的发送资格:同 UTC 日仅首次
+// true,跨日自动复位。发送方在传输失败/410 时调 ReleaseExhaustedNotice
+// 释放名额,让同日后续超限可补发。
+func (e *Engine) ClaimExhaustedNotice(daemonID string) bool {
+	today := e.now().UTC().Unix() / 86400
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := e.stateLocked(daemonID)
+	if st.noticed == today {
+		return false
+	}
+	st.noticed = today
+	return true
+}
+
+// ReleaseExhaustedNotice 释放本日的超限提示名额(提示推送未送达时调用)。
+func (e *Engine) ReleaseExhaustedNotice(daemonID string) {
+	today := e.now().UTC().Unix() / 86400
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if st, ok := e.states[daemonID]; ok && st.noticed == today {
+		st.noticed = 0
+	}
 }
 
 // exemptEvent 审批类事件:用户在终端前等人点头,饿死它等于功能不可用。

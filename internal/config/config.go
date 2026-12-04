@@ -55,10 +55,17 @@ type Config struct {
 	QuotaDailyPro   int64         // pro 档 UTC 日推送上限
 	// QuotaExemptApprovals 时审批类事件豁免速率闸(不豁免日配额)。
 	QuotaExemptApprovals bool
-	// QuotaExemptApprovalPushes 时审批范围推送(approval alert + 云审批 LA)豁免
-	// UTC 日配额:免费档 10 条/日几分钟就会被 LA 更新烧穿,旗舰审批不能被配额哑掉。
-	// 关闭则恢复全面计数(遥测 LA 始终计数)。
+	// QuotaExemptApprovalPushes 时审批范围推送(approval_required/closed)豁免
+	// UTC 日配额——v0.10 旧行为,2026-12-04 起默认关闭:日配额改按「一次投递
+	// = 1 单位」计量且收场推送无条件豁免,审批不再整体逃逸配额。仅作应急
+	// 回滚开关保留(置 1 恢复 v0.10 审批全免语义)。
 	QuotaExemptApprovalPushes bool
+	// QuotaExhaustedNotice 时免费档日配额首次触顶发一条一次性 APNs 提示
+	// (同 UTC 日至多 1 条;Pro / 无 alert token 不发)。0 关闭。
+	QuotaExhaustedNotice bool
+	// APNSQuotaCategory 是超限提示通知的 category(空值回落 DEVPILOT_QUOTA;
+	// App 注册空动作,点通知直达付费墙)。
+	APNSQuotaCategory string
 
 	// —— Pro 档位收据验签(官方部署专用)——
 	// EnforceProTier 开启后,客户端自报 tier=pro 必须附 Apple 签名的
@@ -139,9 +146,13 @@ func FromEnv() (*Config, error) {
 	if c.QuotaExemptApprovals, err = envBool("QUOTA_EXEMPT_APPROVALS", true); err != nil {
 		return nil, err
 	}
-	if c.QuotaExemptApprovalPushes, err = envBool("QUOTA_EXEMPT_APPROVAL_PUSHES", true); err != nil {
+	if c.QuotaExemptApprovalPushes, err = envBool("QUOTA_EXEMPT_APPROVAL_PUSHES", false); err != nil {
 		return nil, err
 	}
+	if c.QuotaExhaustedNotice, err = envBool("QUOTA_EXHAUSTED_NOTICE", true); err != nil {
+		return nil, err
+	}
+	c.APNSQuotaCategory = env("APNS_QUOTA_CATEGORY", "DEVPILOT_QUOTA")
 	if c.EnforceProTier, err = envBool("ENFORCE_PRO_TIER", false); err != nil {
 		return nil, err
 	}

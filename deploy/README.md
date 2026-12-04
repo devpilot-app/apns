@@ -95,12 +95,38 @@ migrations at the moment. To roll back, point `image:` back at the previous tag.
   old string, so keep `APNS_CATEGORY=DEVPLOT_APPROVAL` in `.env` until the
   app update with dual-category registration has rolled out, then drop the
   line to fall back to the new default.
-- `QUOTA_EXEMPT_APPROVAL_PUSHES=1` (default) exempts approval-scoped pushes
-  (approval alerts + cloud-approval Live Activity) from the UTC daily quota;
-  telemetry Live Activity pushes still count.
+- `QUOTA_EXEMPT_APPROVAL_PUSHES` defaulted to `1` in v0.3–v0.10; since
+  v0.11 it defaults to `0` and is an emergency kill-switch only (see the
+  v0.11 quota-policy section below).
 - New REST endpoints: `POST /v1/decisions` (device credential; used by
   Live Activity buttons and as the notification-action fallback) and
   push-to-start reporting via `POST /v1/la-tokens {"event":"push_start"}`.
+
+### v0.11 daily-quota policy (2026-12-04)
+
+The free tier's 10-pushes/day quota now genuinely applies to approvals:
+
+- **One delivery (event × device) = one unit.** A card start plus its
+  fallback alert, or the cloud card plus the legacy session Live Activity,
+  share a single unit — the old per-APNs-request metering could burn 2 units
+  per approval or block the fallback after a 410.
+- **Close/session-ended pushes are unconditionally exempt.** An exhausted
+  quota can never leave a shown lock-screen card undismissed (invariant I4).
+- `QUOTA_EXEMPT_APPROVAL_PUSHES` defaults to `0`. Set it to `1` to restore
+  the v0.10 behavior (all approval-scope pushes exempt) in an emergency.
+- **Exhausted notice (default on, `QUOTA_EXHAUSTED_NOTICE=0` to silence):**
+  the first time a free daemon hits the wall on a UTC day, the device gets
+  one action-less "Daily push limit reached" push (category
+  `DEVPILOT_QUOTA`, collapse id `quota-<day>`); tapping it opens the app's
+  paywall. Pro and self-hosted relays never send it.
+- `GET /v1/pending` carries an additive `quota: {used, limit, reset_at}`
+  snapshot when the daily gate is on (absent on self-hosted).
+
+**Migration on existing deployments:** if `.env` still pins
+`QUOTA_EXEMPT_APPROVAL_PUSHES=1`, remove the line (or set `0`) **in the same
+`docker compose up -d` as the image bump to 0.11** — flipping the env before
+the image would make the old binary count `session_ended` pushes, which the
+new policy exempts.
 
 ### Pro tier receipt enforcement (official deployment only)
 

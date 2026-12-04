@@ -2,7 +2,9 @@ package deliver
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -103,6 +105,12 @@ func (c *testClock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.t
+}
+
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.t = c.t.Add(d)
 }
 
 func event(typ wire.EventType, approvalID string) wire.Envelope {
@@ -637,9 +645,10 @@ func TestQuestionExpiredCloseIsSilent(t *testing.T) {
 	}
 }
 
-// TestApprovalPushesExemptFromDailyQuota 审批范围推送豁免日配额(默认开):
-// 免费档 1 条/日也能连发审批 alert 与 close 替换,审批不因配额哑火。
-func TestApprovalPushesExemptFromDailyQuota(t *testing.T) {
+// TestApprovalPushesExemptFromDailyQuotaKillSwitchOptIn 应急开关（v0.10 旧行为，
+// 2026-12-04 起默认关）：QuotaExemptApprovalPushes 置 true 时审批范围推送
+// 整体豁免日配额——免费档 1 条/日也能连发审批 alert 与 close 替换。
+func TestApprovalPushesExemptFromDailyQuotaKillSwitchOptIn(t *testing.T) {
 	s, dev := setupStore(t, "apns-token")
 	f := &fakePusher{}
 	clock := &testClock{t: time.Unix(testNow, 0)}
@@ -1301,5 +1310,412 @@ func TestNotifyOnlyExpiredCloseIsSilent(t *testing.T) {
 	d.Notify(context.Background(), dev, n)
 	if calls := f.snapshot(); len(calls) != 0 {
 		t.Fatalf("notify_only expired close 不得再发通知,实际 %d 条", len(calls))
+	}
+}
+
+// ---------- 日配额计量（2026-12-04 拍板：一次投递 = 1 单位；收场无条件豁免）----------
+
+// isNotice 从请求载荷识别超限提示推送（alerts 的 type 是 wire.EventType 串，
+// 提示的 type 是 quota_exhausted，天然可区分）。
+func isNotice(req apns.Request) bool {
+	m, ok := req.Payload.(map[string]any)
+	if !ok {
+		return false
+	}
+	typ, _ := m["type"].(string)
+	return typ == quotaNoticeType
+}
+
+func countNotices(calls []apns.Request) int {
+	n := 0
+	for _, c := range calls {
+		if isNotice(c) {
+			n++
+		}
+	}
+	return n
+}
+
+// TestApprovalCard410FallbackRidesSingleQuotaUnit 起卡 410 回落 alert 共用
+// 同一配额单位:免费档 1 条/日也必须「有卡或通知」二选一送达,绝不因 410
+// 回落把第 10 条烧掉后 alert 又撞墙（不变量 I1:无卡无通知）。
+func TestApprovalCard410FallbackRidesSingleQuotaUnit(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	if err := s.SetPushToStartToken(dev.ID, "pts-token", testNow); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := s.Device(dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakePusher{respond: func(req apns.Request) (apns.Result, error) {
+		if req.PushType == "liveactivity" {
+			return apns.Result{Status: 410, Reason: "Unregistered", Prune: true}, nil
+		}
+		return apns.Result{Status: 200}, nil
+	}}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d, m := newDelivererWithQuota(t, s, f, clock, time.Second, eng)
+
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_1"))
+	calls := f.snapshot()
+	if len(calls) != 2 || calls[0].PushType != "liveactivity" || calls[1].PushType != "alert" {
+		t.Fatalf("want [410 start, fallback alert], got %+v", calls)
+	}
+	if strings.Contains(m.Render(), "devpilot_quota_rejected_total{") {
+		t.Fatalf("回落 alert 不得再扣配额:\n%s", m.Render())
+	}
+	if used, _, _ := eng.PushUsage(store.TierFree, testDaemon); used != 1 {
+		t.Fatalf("一次投递应恰好扣 1 单位,实际 %d", used)
+	}
+}
+
+// TestQuotaBlockedDeliveryDeniesOnceAndSkipsFallback 超限后起卡被拒:
+// 只记一次拒绝指标,alert 回落不再二次扣减/重复提示。
+func TestQuotaBlockedDeliveryDeniesOnceAndSkipsFallback(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	if err := s.SetPushToStartToken(dev.ID, "pts-token", testNow); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := s.Device(dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fakePusher{}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d, m := newDelivererWithQuota(t, s, f, clock, time.Second, eng)
+
+	// 第 1 条:起卡成功,烧掉唯一配额。
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_1"))
+	// 第 2 条:起卡被拒,alert 回落同样短路——APNs 零调用。
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_2"))
+	calls := f.snapshot()
+	if len(calls) != 1 {
+		t.Fatalf("超限后不得再出任何 APNs 调用,实际 %+v", calls)
+	}
+	if !strings.Contains(m.Render(), `devpilot_quota_rejected_total{kind="push_liveactivity:cloud"} 1`) {
+		t.Fatalf("应恰好记一次拒绝:\n%s", m.Render())
+	}
+	if strings.Count(m.Render(), "devpilot_quota_rejected_total{") != 1 {
+		t.Fatalf("拒绝指标只能有一行(回落腿不重复计):\n%s", m.Render())
+	}
+}
+
+// TestTaskCompleteAlertAndLegacyLAOneUnit task_complete 的 alert + 云卡 end +
+// 遗留会话 LA end 三条腿共用同一单位(旧版 App 设备)。
+func TestTaskCompleteAlertAndLegacyLAOneUnit(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	if err := s.PutLAToken(store.LAToken{
+		DeviceID: dev.ID, DaemonID: testDaemon, SessionID: "sess_1",
+		PushToken: "la-token", UpdatedAt: testNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakePusher{}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d, _ := newDelivererWithQuota(t, s, f, clock, 10*time.Millisecond, eng)
+
+	d.Notify(context.Background(), dev, event(wire.EventTaskComplete, ""))
+	waitFor(t, "all three legs delivered", func() bool { return len(f.snapshot()) >= 3 })
+	time.Sleep(50 * time.Millisecond)
+	if calls := f.snapshot(); len(calls) != 3 {
+		t.Fatalf("task_complete 三腿(alert+云end+遗留LA)都应送达: %d", len(calls))
+	}
+	if used, _, _ := eng.PushUsage(store.TierFree, testDaemon); used != 1 {
+		t.Fatalf("三条腿应共用 1 单位,实际 %d", used)
+	}
+}
+
+// TestCloseAndSessionEndedAlwaysExempt 收场/会话结束无条件免计日配额:
+// 配额打满后审批卡的 end 与残留卡安全网收场仍全部送达(不变量 I4:
+// 别处收场也消失,僵尸卡不得因超限滞留)。
+func TestCloseAndSessionEndedAlwaysExempt(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	for approvalID, token := range map[string]string{"apv_a": "la-a", "apv_b": "la-b"} {
+		if err := s.PutLAToken(store.LAToken{
+			DeviceID: dev.ID, DaemonID: testDaemon, SessionID: "sess_1",
+			ApprovalID: approvalID, PushToken: token, UpdatedAt: testNow,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f := &fakePusher{}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d, m := newDelivererWithQuota(t, s, f, clock, time.Second, eng)
+
+	// 烧掉唯一配额(审批 alert,无卡可起)。
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_x"))
+	if used, _, _ := eng.PushUsage(store.TierFree, testDaemon); used != 1 {
+		t.Fatalf("前置:配额应已耗尽,实际 %d", used)
+	}
+	// 超限状态下 close apv_a:end 推送必须送达并剪 token。
+	closeA := event(wire.EventApprovalClosed, "apv_a")
+	closeA.Payload.StatusText = wire.CloseReasonApproved
+	d.Notify(context.Background(), dev, closeA)
+	// session_ended 安全网:同会话残留的 apv_b 卡也要收走。
+	sessEnd := event(wire.EventSessionEnded, "")
+	sessEnd.SessionID = "sess_1"
+	d.Notify(context.Background(), dev, sessEnd)
+
+	ended := map[string]bool{}
+	for _, c := range f.snapshot() {
+		if p, ok := c.Payload.(wire.CloudApprovalPush); ok && p.APS.Event == "end" {
+			ended[c.DeviceToken] = true
+		}
+	}
+	if !ended["la-a"] || !ended["la-b"] {
+		t.Fatalf("超限下两张审批卡仍必须被 end(I4): %v", ended)
+	}
+	if strings.Contains(m.Render(), "devpilot_quota_rejected_total{") {
+		t.Fatalf("收场推送不得记任何拒绝:\n%s", m.Render())
+	}
+	if used, _, _ := eng.PushUsage(store.TierFree, testDaemon); used != 1 {
+		t.Fatalf("收场推送不得扣配额,实际 %d", used)
+	}
+	if _, ok, _ := s.LATokenForApproval(dev.ID, "apv_a"); ok {
+		t.Fatal("送达的 end 应照常剪除卡 token")
+	}
+}
+
+// TestQuotaChargedPerDevice 配额按设备计:同一事件对两台设备的投递各扣
+// 1 单位(与「用户收到的推送条数」口径一致)。
+func TestQuotaChargedPerDevice(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	// 第二台设备:注册第二个配对会话并兑换。
+	code2 := "ZYXWVUTSRQPONMLKJIHG"
+	if err := s.RegisterPairingSession(store.PairingSession{
+		CodeHash: pairing.CodeHash(code2), DaemonID: testDaemon, DaemonName: "mac2",
+		CredHash:  pairing.SecretHash("fedcba9876543210fedcba9876543210"),
+		ExpiresAt: testNow + 900, CreatedAt: testNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dev2 := store.Device{
+		ID: "dv_0123456789abcdef_2", CredHash: pairing.SecretHash(strings.Repeat("t", 32)),
+		APNSToken: "apns-token-2", Name: "iPad",
+	}
+	if _, _, err := s.Pair(pairing.CodeHash(code2), dev2, store.TierFree, testNow, true); err != nil {
+		t.Fatal(err)
+	}
+	dev2, err := s.Device(dev2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f := &fakePusher{}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d, m := newDelivererWithQuota(t, s, f, clock, time.Second, eng)
+
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_1"))
+	d.Notify(context.Background(), dev2, event(wire.EventApprovalRequired, "apv_1"))
+	calls := f.snapshot()
+	if len(calls) != 1 || calls[0].DeviceToken != "apns-token" {
+		t.Fatalf("第二台设备应被配额拦截: %+v", calls)
+	}
+	if !strings.Contains(m.Render(), `devpilot_quota_rejected_total{kind="push_alert"} 1`) {
+		t.Fatalf("metrics:\n%s", m.Render())
+	}
+}
+
+// TestQuotaExhaustedNoticeOncePerDay 免费档首次触顶发一条一次性提示:
+// 同 UTC 日不重复、不占配额、载荷无审批键;次日配额重置后不再提示。
+func TestQuotaExhaustedNoticeOncePerDay(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	f := &fakePusher{}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 2, Now: clock.Now})
+	m := metrics.New()
+	d := New(Config{Store: s, Pusher: f, Metrics: m, Quota: eng,
+		Now: clock.Now, Throttle: time.Second, QuotaExhaustedNotice: true})
+
+	// 前两条正常送达。
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_1"))
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_2"))
+	if n := countNotices(f.snapshot()); n != 0 {
+		t.Fatalf("未触顶不得发提示: %d", n)
+	}
+	// 第 3 条被拒 → 触发提示。
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_3"))
+	calls := f.snapshot()
+	if len(calls) != 3 {
+		t.Fatalf("want [alert, alert, 拒绝+提示], got %+v", calls)
+	}
+	notice := calls[2]
+	if !isNotice(notice) {
+		t.Fatalf("第 3 条推送应是超限提示: %+v", notice)
+	}
+	if notice.PushType != "alert" || notice.Priority != 10 {
+		t.Fatalf("notice params = %+v", notice)
+	}
+	if notice.CollapseID != "quota-"+strconv.FormatInt(testNow/86400, 10) {
+		t.Fatalf("collapse = %q", notice.CollapseID)
+	}
+	payload := notice.Payload.(map[string]any)
+	if payload["approval_id"] != nil || payload["event_id"] != nil {
+		t.Fatalf("提示不得携带审批键(永不成审批面): %+v", payload)
+	}
+	if payload["daemon_id"] != testDaemon || payload["limit"] != int64(2) {
+		t.Fatalf("payload = %+v", payload)
+	}
+	aps := payload["aps"].(map[string]any)
+	if aps["category"] != defaultQuotaCategory || aps["thread-id"] != "quota" {
+		t.Fatalf("aps = %+v", aps)
+	}
+	if _, hasSound := aps["sound"]; !hasSound {
+		t.Fatal("提示应有声音")
+	}
+	if _, hasInterrupt := aps["interruption-level"]; hasInterrupt {
+		t.Fatal("提示不得抢占打断级别")
+	}
+	// 提示不占配额:用量仍是 2。
+	if used, _, _ := eng.PushUsage(store.TierFree, testDaemon); used != 2 {
+		t.Fatalf("提示不得扣配额,实际 %d", used)
+	}
+	// 第 4 条同日被拒:不重复提示。
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_4"))
+	if n := countNotices(f.snapshot()); n != 1 {
+		t.Fatalf("同日提示只能一条,实际 %d", n)
+	}
+	if !strings.Contains(m.Render(), `devpilot_apns_pushes_total{kind="quota_notice",status="200"} 1`) {
+		t.Fatalf("metrics:\n%s", m.Render())
+	}
+	// 跨 UTC 零点:配额重置,推送放行且不再有新提示。
+	// (apv_4 被拒时 alert 腿短路、无提示——当日累计调用 = 3 alert + 1 提示。)
+	now := clock.Now()
+	nextMidnight := now.UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
+	clock.Advance(nextMidnight.Sub(now))
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_5"))
+	calls = f.snapshot()
+	if len(calls) != 4 || countNotices(calls) != 1 {
+		t.Fatalf("次日应恢复推送且无新提示: %+v", calls)
+	}
+}
+
+// TestQuotaExhaustedNoticeSkippedForProAndWithoutAlertToken Pro 档与无 alert
+// token 的设备不发提示(名额也不被无 token 设备消耗)。
+func TestQuotaExhaustedNoticeSkippedForProAndWithoutAlertToken(t *testing.T) {
+	// Pro 档:收据验签不在 deliverer 层,直接落库 tier=pro。
+	s, dev := setupStore(t, "apns-token")
+	if err := s.SetDaemonTier(testDaemon, store.TierPro, testNow); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakePusher{}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyPro: 1, Now: clock.Now})
+	d := New(Config{Store: s, Pusher: f, Metrics: metrics.New(), Quota: eng,
+		Now: clock.Now, Throttle: time.Second, QuotaExhaustedNotice: true})
+
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_1"))
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_2"))
+	calls := f.snapshot()
+	if len(calls) != 1 || countNotices(calls) != 0 {
+		t.Fatalf("Pro 触顶不得发提示: %+v", calls)
+	}
+
+	// 仅 LA token 的设备(无 alert token):拒绝时不发提示。
+	s2, dev2 := setupStore(t, "")
+	if err := s2.PutLAToken(store.LAToken{
+		DeviceID: dev2.ID, DaemonID: testDaemon, SessionID: "sess_1",
+		PushToken: "la-token", UpdatedAt: testNow,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f2 := &fakePusher{}
+	eng2 := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d2 := New(Config{Store: s2, Pusher: f2, Metrics: metrics.New(), Quota: eng2,
+		Now: clock.Now, Throttle: 10 * time.Millisecond, QuotaExhaustedNotice: true})
+	d2.Notify(context.Background(), dev2, event(wire.EventToolRunning, ""))
+	waitFor(t, "first LA push", func() bool { return len(f2.snapshot()) == 1 })
+	d2.Notify(context.Background(), dev2, event(wire.EventToolFinished, ""))
+	time.Sleep(100 * time.Millisecond)
+	if n := countNotices(f2.snapshot()); n != 0 {
+		t.Fatalf("无 alert token 的设备不得发提示: %+v", f2.snapshot())
+	}
+}
+
+// TestQuotaExhaustedNotice410PrunesToken 提示遇 410:剪 alert token 并释放
+// 当日名额,同日后续触顶可补发。
+func TestQuotaExhaustedNotice410PrunesToken(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	f := &fakePusher{respond: func(req apns.Request) (apns.Result, error) {
+		if isNotice(req) {
+			return apns.Result{Status: 410, Reason: "Unregistered", Prune: true}, nil
+		}
+		return apns.Result{Status: 200}, nil
+	}}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d := New(Config{Store: s, Pusher: f, Metrics: metrics.New(), Quota: eng,
+		Now: clock.Now, Throttle: time.Second, QuotaExhaustedNotice: true})
+
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_1"))
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_2"))
+	got, err := s.Device(dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.APNSToken != "" {
+		t.Fatalf("失效 token 应被剪除: %q", got.APNSToken)
+	}
+	// 名额已释放:apv_3 触顶再次尝试提示。
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_3"))
+	if n := countNotices(f.snapshot()); n != 2 {
+		t.Fatalf("释放后同日应可补发提示,实际 %d 次: %+v", n, f.snapshot())
+	}
+}
+
+// TestQuotaExhaustedNoticeTransportFailureReleasesClaim 提示传输失败:释放
+// 名额让同日后续触顶重试。
+func TestQuotaExhaustedNoticeTransportFailureReleasesClaim(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	f := &fakePusher{respond: func(req apns.Request) (apns.Result, error) {
+		if isNotice(req) {
+			return apns.Result{}, errors.New("connection reset")
+		}
+		return apns.Result{Status: 200}, nil
+	}}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d := New(Config{Store: s, Pusher: f, Metrics: metrics.New(), Quota: eng,
+		Now: clock.Now, Throttle: time.Second, QuotaExhaustedNotice: true})
+
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_1"))
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_2"))
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_3"))
+	if n := countNotices(f.snapshot()); n != 2 {
+		t.Fatalf("传输失败应释放名额供后续重试,实际 %d 次", n)
+	}
+}
+
+// TestQuotaExhaustedNoticePayloadCarriesNoApprovalKeys 超限提示永不成审批面
+// (不变量 I1/I2 的钉子):载荷不带 approval_id/event_id,topic 走 alert 主题,
+// category 空动作串——审批路由分支无从命中,卡面/通知面不可能被它伪造。
+func TestQuotaExhaustedNoticePayloadCarriesNoApprovalKeys(t *testing.T) {
+	s, dev := setupStore(t, "apns-token")
+	f := &fakePusher{}
+	clock := &testClock{t: time.Unix(testNow, 0)}
+	eng := quota.New(quota.Config{QuotaDailyFree: 1, Now: clock.Now})
+	d := New(Config{Store: s, Pusher: f, Metrics: metrics.New(), Quota: eng,
+		Now: clock.Now, Throttle: time.Second, QuotaExhaustedNotice: true})
+
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_1"))
+	d.Notify(context.Background(), dev, event(wire.EventApprovalRequired, "apv_2"))
+	notice := f.snapshot()[1]
+	if !isNotice(notice) {
+		t.Fatalf("第二次投递应触发提示: %+v", notice)
+	}
+	payload := notice.Payload.(map[string]any)
+	for _, key := range []string{"approval_id", "event_id", "session_id"} {
+		if _, ok := payload[key]; ok {
+			t.Fatalf("提示不得携带 %s(永不成审批面): %+v", key, payload)
+		}
+	}
+	if notice.Topic != alertTopic || notice.CollapseID == "" {
+		t.Fatalf("notice = %+v", notice)
 	}
 }
