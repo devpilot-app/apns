@@ -376,3 +376,39 @@ Hub 与 Server **共用同一注册表实例**(main.go 装配)。
 App v0.8 发版。2a 加端点不删旧路 → hook 升级(cask)→ `transport="ws"` 指标
 归零 → 2b 删 `/ws/*`、Hub、`coder/websocket` 依赖、Caddy `flush_interval -1`
 (长轮询一次性写完,不再需要)。
+
+### 18.4 daemon 端点(Stage 2a,relay v0.9)
+
+| 端点 | 契约 | 失败面 | 限流(每 daemon) |
+|---|---|---|---|
+| `POST /v1/events` | `{"events":[Envelope…]}` ≤100 条;**独立 body 帽 1MiB**(全局 64KiB 装不下批量);响应 `{"acks":[Ack…]}` 同序 | 400 坏 JSON/空批;413 超批量;401;429。逐条 ack:accepted / rejected(坏 envelope / 跨 daemon / 配额) | 240/min |
+| `GET /v1/daemon/wait?timeout=` | 长轮询:`{"server_ts","features","decisions[]","signals[]"}` 一次拿全;空载挂起到超时 **204**;timeout 钳 [1,25]s | 401;429 | 200/min |
+| `POST /v1/daemon/acks` | `{"acks":[{"approval_id","status"}]}` → 204 | 401;429 | 120/min |
+| `POST /v1/signal` | hook answer(= WSS p2p_signal daemon→app 同款授权:目标须已绑定设备) | 400 坏信封/跨 daemon;403 未绑定;401;429;202 = 受理无投递(无挂起会合且无 WS App,与 WSS 静默丢弃对齐,hook 不重试 answer) | 60/min |
+
+处理管线:events 逐条走 `Hub.Ingest`——**与 WSS onEvent 共用**(配额 →
+AppendInbox → pending/close 状态机 → WS App 扇出 + APNs);wait = replayDecisions
+(UndeliveredDecisions) + 信令队列一次取走;acks = MarkDecisionDelivered 批量。
+
+在途状态(`internal/wss` hub 扩展):
+- presence = WS 连接 **或** 挂起 wait + 5s 宽限;`devpilot_daemon_http_presence`
+  指标随时反映(2b 发版闸门 = 它与 `devpilot_daemon_connections` 此消彼长);
+- 每 daemon 一挂起,新 wait 顶旧(旧请求空收集 → 204);decision 落地/信令入队
+  即 `WakeDaemon`;
+- SignalToDaemon 路由:WS 连接优先 → HTTP 队列(容量 32,满丢最旧)→ 离线。
+
+关停:`http.Server.RegisterOnShutdown(hub.DrainWaits)`——25s 挂起窗不吃
+Shutdown 的 10s 预算。
+
+**hook 侧纪律(2a 同批)**:日志短语逐字保留(排障手册 grep):`connected to
+relay` / `relay connection lost, reconnecting soon` / `received decision from
+phone`;OnFeatures 每连接周期去重(wait 每轮随行 features,不去重会每 25s 重启
+一次 STUN 保活循环);`/v1/events` 404 → LastError 固定话术 "relay does not
+support HTTP transport (needs relay >= v0.9)",doctor 能力探针同理。
+
+**遥测三类停报(2026-12-04 拍板,hook 侧)**:session_started / tool_running /
+tool_finished 在 gateway 出口(WAL 之前)过滤——全链路无消费者(App 卡面/决策面
+忽略、APNs 不推),对账时代每次同步被白拉一遍。approval_required / approval_closed
+(终端已答对账载体,I4)/ task_complete / session_ended 照常上报;闸门模式的
+PreToolUse 审批走 approval_required 不受影响;适配器层照常产出(适配器语义
+测试不动)。
