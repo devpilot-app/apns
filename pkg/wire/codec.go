@@ -48,59 +48,8 @@ func Decode(data []byte) (any, error) {
 			return nil, fmt.Errorf("wire: ack missing msg_id")
 		}
 		return &m, nil
-	case KindHello:
-		var m Hello
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		if err := m.Validate(); err != nil {
-			return nil, err
-		}
-		return &m, nil
-	case KindHelloAck:
-		var m HelloAck
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		return &m, nil
-	case KindPing:
-		var m Ping
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		return &m, nil
-	case KindPong:
-		var m Pong
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		return &m, nil
-	case KindResync:
-		var m Resync
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		if err := m.Validate(); err != nil {
-			return nil, err
-		}
-		return &m, nil
 	case KindResyncResult:
 		var m ResyncResult
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		return &m, nil
-	case KindLAToken:
-		var m LAToken
-		if err := json.Unmarshal(data, &m); err != nil {
-			return nil, err
-		}
-		if err := m.Validate(); err != nil {
-			return nil, err
-		}
-		return &m, nil
-	case KindLATokenAck:
-		var m LATokenAck
 		if err := json.Unmarshal(data, &m); err != nil {
 			return nil, err
 		}

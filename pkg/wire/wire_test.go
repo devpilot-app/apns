@@ -289,18 +289,6 @@ func TestCloudApprovalPushShapes(t *testing.T) {
 	}
 }
 
-// TestHelloValidation 确认角色与身份字段的约束。
-func TestHelloValidation(t *testing.T) {
-	ok := Hello{V: Version, Kind: KindHello, MsgID: "m", Role: RoleApp, DeviceID: "d"}
-	if err := ok.Validate(); err != nil {
-		t.Fatalf("合法 hello 被拒: %v", err)
-	}
-	bad := Hello{V: Version, Kind: KindHello, MsgID: "m", Role: RoleDaemon}
-	if err := bad.Validate(); err == nil {
-		t.Fatal("daemon 缺少 daemon_id 应报错")
-	}
-}
-
 // TestPayloadTmuxWindowOmitEmpty 钉 tmux_window 的加性契约:空值不落键
 // (旧 daemon/旧 App parity),非空原样往返。
 func TestPayloadTmuxWindowOmitEmpty(t *testing.T) {
@@ -384,35 +372,6 @@ func TestPayloadRouteFieldsOmitEmpty(t *testing.T) {
 	var back Envelope
 	if err := json.Unmarshal(with, &back); err != nil || back.Payload.ProjectDir != "/repo" || back.Payload.TmuxPane != "%3" {
 		t.Fatalf("往返丢失路由字段: %v %q %q", err, back.Payload.ProjectDir, back.Payload.TmuxPane)
-	}
-}
-
-// TestLATokenApprovalIDRoundTrip 一审批一卡的 token 上报带 approval_id；
-// 不带时是旧版 App 的会话级 token，语义不变。
-func TestLATokenApprovalIDRoundTrip(t *testing.T) {
-	raw, err := Encode(&LAToken{V: Version, Kind: KindLAToken, MsgID: "m", DaemonID: "dd", SessionID: "s",
-		PushToken: "tok", Event: LAStart, TS: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), "approval_id") {
-		t.Fatalf("会话级 token 不应落 approval_id 键: %s", raw)
-	}
-	with, err := Encode(&LAToken{V: Version, Kind: KindLAToken, MsgID: "m", DaemonID: "dd", SessionID: "s",
-		ApprovalID: "apv_1", PushToken: "tok", Event: LAStart, TS: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	msg, err := Decode(with)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tok, ok := msg.(*LAToken)
-	if !ok || tok.ApprovalID != "apv_1" {
-		t.Fatalf("审批级 token 往返丢失 approval_id: %T %+v", msg, msg)
-	}
-	if err := tok.Validate(); err != nil {
-		t.Fatalf("审批级 token 应通过校验: %v", err)
 	}
 }
 

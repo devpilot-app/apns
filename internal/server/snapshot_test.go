@@ -14,7 +14,8 @@ import (
 
 	"github.com/devpilot-app/apns/internal/metrics"
 	"github.com/devpilot-app/apns/internal/store"
-	"github.com/devpilot-app/apns/internal/wss"
+	"github.com/devpilot-app/apns/internal/approval"
+	"github.com/devpilot-app/apns/internal/daemonlink"
 )
 
 // TestSnapshotDisabledWithoutToken METRICS_TOKEN 未设时端点整体禁用:
@@ -89,8 +90,9 @@ func TestSnapshotConcurrent409(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	m := metrics.New()
-	hub := wss.New(wss.Config{Store: st, Metrics: m})
-	srv, err := New(Config{Store: st, Hub: hub, Metrics: m, MetricsToken: "s3cret"})
+	links := daemonlink.New(daemonlink.Config{})
+	engine := approval.New(approval.Config{Store: st, Metrics: m, Links: links})
+	srv, err := New(Config{Store: st, Approval: engine, Links: links, Metrics: m, MetricsToken: "s3cret"})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,78 +34,23 @@ func TestRendezvousDaemonOffline409(t *testing.T) {
 	}
 }
 
-// TestRendezvousRoundTripViaDaemonWS 全链路:offer 经 daemon 在线 WS 转发,
-// answer 回流时在同一 HTTP 响应里返回;DeviceID 以凭据盖章,自报值被覆盖。
-func TestRendezvousRoundTripViaDaemonWS(t *testing.T) {
-	env := newTestEnv(t)
-	env.registerAndPair(t)
-
-	daemon := dial(t, env.ts, "/ws/daemon", env.cred)
-	hello(t, daemon, wire.Hello{
-		V: wire.Version, Kind: wire.KindHello, MsgID: "m_hello_d",
-		Role: wire.RoleDaemon, DaemonID: testDaemonID, TS: time.Now().Unix(),
-	})
-
-	type result struct {
-		status int
-		body   []byte
-	}
-	done := make(chan result, 1)
-	go func() {
-		resp, body := env.post(t, "/v1/rendezvous", offerFor(testDaemonID), env.deviceCr)
-		done <- result{resp.StatusCode, body}
-	}()
-
-	// daemon 侧收到盖章后的 offer。
-	forwarded, ok := recv(t, daemon).(*wire.P2PSignal)
-	if !ok {
-		t.Fatal("daemon should receive the forwarded offer")
-	}
-	if forwarded.DeviceID != env.deviceID {
-		t.Fatalf("offer device_id should be stamped to %q, got %q", env.deviceID, forwarded.DeviceID)
-	}
-	if forwarded.Body != `{"version":1,"phase":"offer"}` {
-		t.Fatalf("offer body altered: %s", forwarded.Body)
-	}
-
-	// daemon 回 answer（MsgID 每次新造,DeviceID 回填目标设备）。
-	answer := wire.P2PSignal{
-		V: wire.Version, Kind: wire.KindP2PSignal, MsgID: "m_answer_fresh",
-		DaemonID: testDaemonID, DeviceID: env.deviceID,
-		Body: `{"version":1,"phase":"answer","addrs":["/ip4/10.0.0.5/udp/4001/quic-v1"]}`,
-		TS:   time.Now().Unix(),
-	}
-	send(t, daemon, answer)
-
-	select {
-	case got := <-done:
-		if got.status != http.StatusOK {
-			t.Fatalf("rendezvous should 200: %d %s", got.status, got.body)
-		}
-		var sig wire.P2PSignal
-		if err := json.Unmarshal(got.body, &sig); err != nil {
-			t.Fatalf("answer body not a P2PSignal: %v (%s)", err, got.body)
-		}
-		if sig.DeviceID != env.deviceID || sig.Body != answer.Body {
-			t.Fatalf("answer round-trip mismatch: %+v", sig)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("rendezvous request never completed")
-	}
-}
-
-// TestRendezvousAnswerTimeout504 daemon 在线但 answer 未回流 → 挂起窗到点 504。
+// TestRendezvousAnswerTimeout504 daemon 在线（挂起 wait 领走了 offer）但
+// answer 未回流 → 挂起窗到点 504。
 func TestRendezvousAnswerTimeout504(t *testing.T) {
 	env := newTestEnvOpts(t, testEnvOpts{RendezvousTimeout: 200 * time.Millisecond})
 	env.registerAndPair(t)
 
-	daemon := dial(t, env.ts, "/ws/daemon", env.cred)
-	hello(t, daemon, wire.Hello{
-		V: wire.Version, Kind: wire.KindHello, MsgID: "m_hello_d",
-		Role: wire.RoleDaemon, DaemonID: testDaemonID, TS: time.Now().Unix(),
-	})
+	// hook 形态:无 WS,只有长轮询在场。
+	done := make(chan int, 1)
+	go func() {
+		resp, _ := env.doXFF(t, http.MethodGet, "/v1/daemon/wait?timeout=5", nil, env.cred, "")
+		done <- resp.StatusCode
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for env.links.Count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
 
-	start := time.Now()
 	resp, body := env.post(t, "/v1/rendezvous", offerFor(testDaemonID), env.deviceCr)
 	if resp.StatusCode != http.StatusGatewayTimeout {
 		t.Fatalf("unanswered rendezvous should 504: %d %s", resp.StatusCode, body)
@@ -113,39 +58,53 @@ func TestRendezvousAnswerTimeout504(t *testing.T) {
 	if !strings.Contains(string(body), "answer_timeout") {
 		t.Fatalf("expected answer_timeout error, got %s", body)
 	}
-	if elapsed := time.Since(start); elapsed > 5*time.Second {
-		t.Fatalf("timeout took too long: %v", elapsed)
+	// wait 收到了 offer（信令经队列领取），hook 侧不回即超时收场。
+	if code := <-done; code != http.StatusOK {
+		t.Fatalf("wait should have received the offer (200), got %d", code)
 	}
 }
 
-// TestRendezvousSuperseded 同设备第二个 offer 顶掉挂起中的第一个请求。
+// TestRendezvousSuperseded 同设备第二个 offer 顶掉挂起中的第一个请求；
+// answer 只完成在场槽（第二个）。
 func TestRendezvousSuperseded(t *testing.T) {
 	env := newTestEnv(t)
 	env.registerAndPair(t)
 
-	daemon := dial(t, env.ts, "/ws/daemon", env.cred)
-	hello(t, daemon, wire.Hello{
-		V: wire.Version, Kind: wire.KindHello, MsgID: "m_hello_d",
-		Role: wire.RoleDaemon, DaemonID: testDaemonID, TS: time.Now().Unix(),
-	})
-
 	type result struct {
 		status int
 		body   []byte
+	}
+
+	// hook 第一轮 wait：在场后发 offer #1（挂槽并转投队列，wait1 领走）。
+	wait1 := make(chan int, 1)
+	go func() {
+		resp, _ := env.doXFF(t, http.MethodGet, "/v1/daemon/wait?timeout=5", nil, env.cred, "")
+		wait1 <- resp.StatusCode
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for env.links.Count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
 	}
 	first := make(chan result, 1)
 	go func() {
 		resp, body := env.post(t, "/v1/rendezvous", offerFor(testDaemonID), env.deviceCr)
 		first <- result{resp.StatusCode, body}
 	}()
-	// 等第一个请求确实挂上槽（daemon 收到转发即成立）。
-	forwarded, ok := recv(t, daemon).(*wire.P2PSignal)
-	if !ok {
-		t.Fatal("daemon should receive the first offer")
+	if code := <-wait1; code != http.StatusOK {
+		t.Fatalf("wait1 should 200 with the first offer, got %d", code)
 	}
-	_ = forwarded
 
-	// 同设备第二个请求:Park 顶掉第一个槽。
+	// hook 第二轮 wait 在场后发 offer #2：Park 顶掉 #1 的槽（409 superseded），
+	// wait2 领走 offer #2，answer 只完成在场槽（第二个）。
+	wait2 := make(chan int, 1)
+	go func() {
+		resp, _ := env.doXFF(t, http.MethodGet, "/v1/daemon/wait?timeout=5", nil, env.cred, "")
+		wait2 <- resp.StatusCode
+	}()
+	deadline = time.Now().Add(5 * time.Second)
+	for env.links.Count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
 	second := make(chan result, 1)
 	go func() {
 		offer := offerFor(testDaemonID)
@@ -153,9 +112,6 @@ func TestRendezvousSuperseded(t *testing.T) {
 		resp, body := env.post(t, "/v1/rendezvous", offer, env.deviceCr)
 		second <- result{resp.StatusCode, body}
 	}()
-	if _, ok := recv(t, daemon).(*wire.P2PSignal); !ok {
-		t.Fatal("daemon should receive the second offer")
-	}
 
 	select {
 	case got := <-first:
@@ -166,12 +122,15 @@ func TestRendezvousSuperseded(t *testing.T) {
 		t.Fatal("first request never settled")
 	}
 
-	// answer 只完成第二个（在场槽）。
-	send(t, daemon, wire.P2PSignal{
+	answer := wire.P2PSignal{
 		V: wire.Version, Kind: wire.KindP2PSignal, MsgID: "m_answer_2",
 		DaemonID: testDaemonID, DeviceID: env.deviceID,
 		Body: `{"version":1,"phase":"answer"}`, TS: time.Now().Unix(),
-	})
+	}
+	resp, body := env.post(t, "/v1/signal", answer, env.cred)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("signal should 204 (completes parked rendezvous): %d %s", resp.StatusCode, body)
+	}
 	select {
 	case got := <-second:
 		if got.status != http.StatusOK {
@@ -179,6 +138,9 @@ func TestRendezvousSuperseded(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("second request never completed")
+	}
+	if code := <-wait2; code != http.StatusOK {
+		t.Fatalf("wait2 should 200 with the second offer, got %d", code)
 	}
 }
 
@@ -279,21 +241,25 @@ func TestBanIgnoresRendezvousExpectedFailures(t *testing.T) {
 
 	const ip = "203.0.113.9"
 
-	// daemon 在线但永不回 answer:504 同样豁免。
-	daemon := dial(t, env.ts, "/ws/daemon", env.cred)
-	hello(t, daemon, wire.Hello{
-		V: wire.Version, Kind: wire.KindHello, MsgID: "m_hello_d",
-		Role: wire.RoleDaemon, DaemonID: testDaemonID, TS: time.Now().Unix(),
-	})
-	_ = daemon
-
-	// 连打 5 次:1 次 504(前 200ms 窗)之后 daemon 在线依旧 504…实际全部 504。
-	// 简化断言:5 次 504 后不得封禁。
+	// daemon 在场(挂起 wait)但永不回 answer:会合全部 504。
+	// 简化断言:5 次 504 后不得封禁。注意会合限流 20/10s,5 次安全。
 	for i := range 5 {
-		resp, body := env.doXFF(t, http.MethodPost, "/v1/rendezvous", offerFor(testDaemonID), env.deviceCr, ip)
-		if resp.StatusCode != http.StatusGatewayTimeout {
-			t.Fatalf("call %d should 504: %d %s", i+1, resp.StatusCode, body)
-		}
+		func() {
+			waitDone := make(chan int, 1)
+			go func() {
+				resp, _ := env.doXFF(t, http.MethodGet, "/v1/daemon/wait?timeout=2", nil, env.cred, ip)
+				waitDone <- resp.StatusCode
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for env.links.Count() == 0 && time.Now().Before(deadline) {
+				time.Sleep(20 * time.Millisecond)
+			}
+			resp, body := env.doXFF(t, http.MethodPost, "/v1/rendezvous", offerFor(testDaemonID), env.deviceCr, ip)
+			if resp.StatusCode != http.StatusGatewayTimeout {
+				t.Fatalf("call %d should 504: %d %s", i+1, resp.StatusCode, body)
+			}
+			<-waitDone
+		}()
 	}
 	resp, _ := env.doXFF(t, http.MethodGet, "/healthz", nil, "", ip)
 	if resp.StatusCode != http.StatusOK {

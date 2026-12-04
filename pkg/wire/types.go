@@ -20,14 +20,7 @@ const (
 	KindEvent        Kind = "event"
 	KindDecision     Kind = "decision"
 	KindAck          Kind = "ack"
-	KindHello        Kind = "hello"
-	KindHelloAck     Kind = "hello_ack"
-	KindPing         Kind = "ping"
-	KindPong         Kind = "pong"
-	KindResync       Kind = "resync"
 	KindResyncResult Kind = "resync_result"
-	KindLAToken      Kind = "la_token"
-	KindLATokenAck   Kind = "la_token_ack"
 	// KindP2PSignal 是 P2P 直连的信令消息（offer/answer 候选交换）。relay
 	// 只做授权转发（app→自己的 daemon；daemon→已绑定的 device），不解释
 	// Body、不落盘——纯转发，打洞失败也不会有任何存量影响。
@@ -121,14 +114,6 @@ const (
 	AckExpired        AckStatus = "expired"
 	AckUnknown        AckStatus = "unknown"
 	AckRejected       AckStatus = "rejected"
-)
-
-// Role 是 WSS 客户端角色。
-type Role string
-
-const (
-	RoleDaemon Role = "daemon"
-	RoleApp    Role = "app"
 )
 
 // LAEvent 是 Live Activity token 生命周期事件。
@@ -265,62 +250,6 @@ type Ack struct {
 	TS         int64     `json:"ts"`
 }
 
-// Hello 是 WSS 建连后的第一条消息。
-type Hello struct {
-	V          int    `json:"v"`
-	Kind       Kind   `json:"kind"`
-	MsgID      string `json:"msg_id"`
-	Role       Role   `json:"role"`
-	DaemonID   string `json:"daemon_id,omitempty"`
-	DeviceID   string `json:"device_id,omitempty"`
-	LastAckSeq int64  `json:"last_ack_seq,omitempty"`
-	Resync     bool   `json:"resync,omitempty"`
-	// Cursor 是 App 上次对账的最新事件 seq（resync_result.next_cursor 回传值）。
-	// resync 对账按此回放「之后」的最新窗口；空 = 全新档，回最新 resyncLimit 条。
-	// 旧版 App 不发此键（json 忽略未知键），对账退化为零游标 = 旧行为，加性演进
-	Cursor string `json:"cursor,omitempty"`
-	TS     int64  `json:"ts"`
-}
-
-// HelloAck 是服务端对 Hello 的确认。
-type HelloAck struct {
-	V        int    `json:"v"`
-	Kind     Kind   `json:"kind"`
-	MsgID    string `json:"msg_id"`
-	RefMsgID string `json:"ref_msg_id"`
-	ServerTS int64  `json:"server_ts"`
-	// Features 是服务端能力位（加性字段，旧客户端忽略未知条目）。已知值：
-	//   "direct"             —— 支持 p2p_signal 转发（直连信令通道可用）
-	//   "stun=<host>:<port>" —— 自建 STUN responder 的公网地址
-	// 客户端按前缀匹配解析 stun 条目，其余未知条目原样忽略。
-	Features []string `json:"features,omitempty"`
-}
-
-// Ping / Pong 用于应用层心跳（WSS 控制帧之外的可观测心跳）。
-type Ping struct {
-	V    int   `json:"v"`
-	Kind Kind  `json:"kind"`
-	TS   int64 `json:"ts"`
-}
-
-// Pong 是 Ping 的应答。
-type Pong struct {
-	V       int   `json:"v"`
-	Kind    Kind  `json:"kind"`
-	RefTime int64 `json:"ref_time"`
-	TS      int64 `json:"ts"`
-}
-
-// Resync 是 App 重连后的对账请求。
-type Resync struct {
-	V      int    `json:"v"`
-	Kind   Kind   `json:"kind"`
-	MsgID  string `json:"msg_id"`
-	Since  int64  `json:"since,omitempty"`
-	Cursor string `json:"cursor,omitempty"`
-	TS     int64  `json:"ts"`
-}
-
 // ResyncResult 是 relay 返回的未完成审批与收件箱增量。
 type ResyncResult struct {
 	V          int        `json:"v"`
@@ -331,32 +260,6 @@ type ResyncResult struct {
 	Events     []Envelope `json:"events,omitempty"`
 	NextCursor string     `json:"next_cursor,omitempty"`
 	TS         int64      `json:"ts"`
-}
-
-// LAToken 是 App 上报 Live Activity push token。
-type LAToken struct {
-	V         int     `json:"v"`
-	Kind      Kind    `json:"kind"`
-	MsgID     string  `json:"msg_id"`
-	DaemonID  string  `json:"daemon_id"`
-	SessionID string  `json:"session_id"`
-	// ApprovalID 非空 = 一审批一卡（新版 App）：该 token 只属于这一条审批的
-	// Live Activity，relay 只用它给这条审批发收场 end 推送。空 = 旧版 App
-	// 的会话级 token（一会话一卡），按会话键存取，行为不变。加性字段。
-	ApprovalID string  `json:"approval_id,omitempty"`
-	PushToken string  `json:"push_token"`
-	Event     LAEvent `json:"event"`
-	TS        int64   `json:"ts"`
-}
-
-// LATokenAck 是 relay 对 token 上报的确认。
-type LATokenAck struct {
-	V      int       `json:"v"`
-	Kind   Kind      `json:"kind"`
-	MsgID  string    `json:"msg_id"`
-	RefID  string    `json:"ref_msg_id"`
-	Status AckStatus `json:"status"`
-	TS     int64     `json:"ts"`
 }
 
 // MaxP2PSignalBody 是 p2p_signal Body 的长度上限。候选清单量级极小
@@ -460,53 +363,6 @@ func (d *Decision) Validate() error {
 		return fmt.Errorf("wire: ts must be a positive unix timestamp")
 	}
 	return nil
-}
-
-// Validate 校验 Hello。
-func (h *Hello) Validate() error {
-	if h.V != Version {
-		return fmt.Errorf("wire: unsupported protocol version %d", h.V)
-	}
-	if h.Kind != KindHello {
-		return fmt.Errorf("wire: hello kind must be hello")
-	}
-	if h.Role != RoleDaemon && h.Role != RoleApp {
-		return fmt.Errorf("wire: unknown role %q", h.Role)
-	}
-	if h.Role == RoleDaemon && h.DaemonID == "" {
-		return fmt.Errorf("wire: daemon role requires daemon_id")
-	}
-	if h.Role == RoleApp && h.DeviceID == "" {
-		return fmt.Errorf("wire: app role requires device_id")
-	}
-	return nil
-}
-
-// Validate 校验重同步请求。
-func (r *Resync) Validate() error {
-	if r.V != Version || r.Kind != KindResync {
-		return fmt.Errorf("wire: invalid resync message")
-	}
-	if r.MsgID == "" {
-		return fmt.Errorf("wire: resync missing msg_id")
-	}
-	return nil
-}
-
-// Validate 校验 Live Activity token 上报。
-func (l *LAToken) Validate() error {
-	if l.V != Version || l.Kind != KindLAToken {
-		return fmt.Errorf("wire: invalid la_token message")
-	}
-	if l.MsgID == "" || l.DaemonID == "" || l.SessionID == "" || l.PushToken == "" {
-		return fmt.Errorf("wire: la_token is missing required fields")
-	}
-	switch l.Event {
-	case LAStart, LAUpdate, LAEnd:
-		return nil
-	default:
-		return fmt.Errorf("wire: unknown la event %q", l.Event)
-	}
 }
 
 // NowUnix 返回协议统一使用的 Unix 秒。

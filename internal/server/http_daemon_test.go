@@ -158,10 +158,10 @@ func TestWaitParksAndWakesByDecision(t *testing.T) {
 
 	// 等 wait 确实挂上(presence 落地)再决策。
 	deadline := time.Now().Add(5 * time.Second)
-	for env.hub.HTTPDaemonsPresent() == 0 && time.Now().Before(deadline) {
+	for env.links.Count() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if env.hub.HTTPDaemonsPresent() != 1 {
+	if env.links.Count() != 1 {
 		t.Fatal("wait should register presence")
 	}
 	resp, body := env.post(t, "/v1/decisions", map[string]any{
@@ -202,7 +202,7 @@ func TestWaitSuperseded(t *testing.T) {
 		first <- result{resp.StatusCode}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
-	for env.hub.HTTPDaemonsPresent() == 0 && time.Now().Before(deadline) {
+	for env.links.Count() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
@@ -239,7 +239,7 @@ func TestSignalCompletesRendezvous(t *testing.T) {
 		waitCh <- waitResult{resp.StatusCode, body}
 	}()
 	deadline := time.Now().Add(5 * time.Second)
-	for env.hub.HTTPDaemonsPresent() == 0 && time.Now().Before(deadline) {
+	for env.links.Count() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
@@ -337,16 +337,16 @@ func TestPresenceCoversParkWindow(t *testing.T) {
 		done <- resp.StatusCode
 	}()
 	deadline := time.Now().Add(5 * time.Second)
-	for env.hub.HTTPDaemonsPresent() == 0 && time.Now().Before(deadline) {
+	for env.links.Count() == 0 && time.Now().Before(deadline) {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if env.hub.HTTPDaemonsPresent() != 1 {
+	if env.links.Count() != 1 {
 		t.Fatal("park 后 presence 应立即为 1")
 	}
 
 	// 7s 处采样：远超旧判据的 5s 宽限，但仍在挂起窗内——必须仍在场。
 	time.Sleep(7 * time.Second)
-	if env.hub.HTTPDaemonsPresent() != 1 {
+	if env.links.Count() != 1 {
 		t.Fatal("挂起窗内 presence 不得掉 0（占空比 bug 回归钉）")
 	}
 
@@ -360,7 +360,7 @@ func TestPresenceCoversParkWindow(t *testing.T) {
 	}
 	// 过期 + 宽限后掉 0（离线判定）。
 	time.Sleep(6 * time.Second)
-	if env.hub.HTTPDaemonsPresent() != 0 {
+	if env.links.Count() != 0 {
 		t.Fatal("挂起过期且超宽限后 presence 应为 0")
 	}
 }

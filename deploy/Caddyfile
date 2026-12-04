@@ -12,10 +12,8 @@
 	# /metrics 只限容器内网直连(HEALTHCHECK/抓取),公网边缘一律 404 兜底。
 	respond /metrics 404
 
-	# WebSocket 需要即时转发，绝不能缓冲。
-	reverse_proxy relay:8080 {
-		flush_interval -1
-	}
+	# 全 REST/长轮询：响应一次性写完，无需防缓冲配置。
+	reverse_proxy relay:8080
 
 	header {
 		-Server

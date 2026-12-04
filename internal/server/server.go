@@ -2,7 +2,6 @@
 package server
 
 import (
-	"bufio"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -20,8 +19,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/coder/websocket"
-
+	"github.com/devpilot-app/apns/internal/approval"
+	"github.com/devpilot-app/apns/internal/daemonlink"
 	"github.com/devpilot-app/apns/internal/id"
 	"github.com/devpilot-app/apns/internal/metrics"
 	"github.com/devpilot-app/apns/internal/pairing"
@@ -29,7 +28,6 @@ import (
 	"github.com/devpilot-app/apns/internal/ratelimit"
 	"github.com/devpilot-app/apns/internal/rendezvous"
 	"github.com/devpilot-app/apns/internal/store"
-	"github.com/devpilot-app/apns/internal/wss"
 	"github.com/devpilot-app/apns/pkg/wire"
 )
 
@@ -62,7 +60,12 @@ const (
 // Config 是 server 依赖。
 type Config struct {
 	Store          *store.Store
-	Hub            *wss.Hub
+	// Approval 是审批状态机（Ingest/决策/合成 close/APNs 扇出）。
+	Approval *approval.Engine
+	// Links 是 daemon 在途状态（长轮询挂起/在场/信令队列）。
+	Links   *daemonlink.Registry
+	// Features 是服务端能力位（原 hello_ack.features 的装配源头）。
+	Features []string
 	Metrics        *metrics.Metrics
 	Logger         *slog.Logger
 	PublicBaseURL  string
@@ -112,8 +115,8 @@ type Server struct {
 
 // New 构造 server。
 func New(cfg Config) (*Server, error) {
-	if cfg.Store == nil || cfg.Hub == nil {
-		return nil, errors.New("server: Store and Hub must not be nil")
+	if cfg.Store == nil || cfg.Approval == nil || cfg.Links == nil {
+		return nil, errors.New("server: Store, Approval and Links must not be nil")
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
@@ -161,9 +164,11 @@ func New(cfg Config) (*Server, error) {
 		cfg.WaitTimeout = defaultWaitTimeout
 	}
 	m := cfg.Metrics
-	m.DaemonConns = func() int { d, _ := cfg.Hub.Counts(); return d }
-	m.AppConns = func() int { _, a := cfg.Hub.Counts(); return a }
-	m.HTTPDaemons = cfg.Hub.HTTPDaemonsPresent
+	// devpilot_daemon_connections 语义随 2b 收窄为「在场 daemon 数」
+	// （HTTP 长轮询）；http_presence 与其同源双发，跑定位与旧看板兼容。
+	m.DaemonConns = cfg.Links.Count
+	m.HTTPDaemons = cfg.Links.Count
+	m.HTTPDaemons = cfg.Links.Count
 	m.Pending = func() int { n, _ := cfg.Store.CountPending(cfg.Now().Unix()); return n }
 	return &Server{cfg: cfg, log: cfg.Logger, now: cfg.Now}, nil
 }
@@ -173,8 +178,6 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/pairing/sessions", s.handlePairingSession)
 	mux.HandleFunc("POST /v1/pair", s.handlePair)
-	mux.HandleFunc("GET /ws/daemon", s.handleDaemonWS)
-	mux.HandleFunc("GET /ws/app", s.handleAppWS)
 	mux.HandleFunc("POST /v1/la-tokens", s.handleLATokenREST)
 	mux.HandleFunc("GET /v1/pending", s.handlePending)
 	mux.HandleFunc("GET /v1/features", s.handleFeatures)
@@ -370,51 +373,6 @@ func (s *Server) resolveTier(claimed store.Tier, proJWS string) store.Tier {
 
 // ---------- WebSocket ----------
 
-func (s *Server) handleDaemonWS(w http.ResponseWriter, r *http.Request) {
-	daemon, ok := s.authDaemon(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "invalid daemon credential")
-		return
-	}
-	// 建连即刷新活跃时刻与观测源 IP,TTL 清理据此判定存续;
-	// LastIP 是 NAT 后公网地址,仅作路由提示(内网直连匹配靠 payload.host_ip)。
-	if err := s.cfg.Store.SetDaemonObservedIP(daemon.ID, s.ipOf(r), s.now().Unix()); err != nil {
-		s.log.Warn("failed to touch daemon liveness", "daemon_id", daemon.ID, "err", err)
-	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		CompressionMode: websocket.CompressionDisabled,
-	})
-	if err != nil {
-		s.log.Warn("daemon websocket upgrade failed", "daemon_id", daemon.ID, "err", err)
-		return
-	}
-	s.log.Info("daemon connected", "daemon_id", daemon.ID)
-	s.cfg.Hub.Serve(r.Context(), conn, wire.RoleDaemon, daemon.ID, daemon.ID, daemon.Tier)
-	s.log.Info("daemon disconnected", "daemon_id", daemon.ID)
-}
-
-func (s *Server) handleAppWS(w http.ResponseWriter, r *http.Request) {
-	device, ok := s.authDevice(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "invalid device credential")
-		return
-	}
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		CompressionMode: websocket.CompressionDisabled,
-	})
-	if err != nil {
-		s.log.Warn("app websocket upgrade failed", "device_id", device.ID, "err", err)
-		return
-	}
-	_ = s.cfg.Store.TouchDevice(device.ID, s.now().Unix())
-	s.log.Info("app connected", "device_id", device.ID, "daemon_id", device.DaemonID)
-	s.cfg.Hub.Serve(r.Context(), conn, wire.RoleApp, device.ID, device.DaemonID, "")
-	s.log.Info("app disconnected", "device_id", device.ID)
-}
-
-// ---------- Live Activity / 对账 ----------
-
-// laTokenRequest 是 /v1/la-tokens 的请求体。event=push_start 时上报设备级
 // push-to-start token(云审批 LA 用,session_id 留空);start/update/end 对应
 // 会话级 activity token 的生命周期。
 type laTokenRequest struct {
@@ -463,9 +421,9 @@ func (s *Server) handleLATokenREST(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "missing push_token")
 			return
 		}
-		// 经 Hub 同路落库：token 迟到而审批已收场时，顺手对该设备补发收场
+		// 经审批引擎同路落库：token 迟到而审批已收场时，顺手对该设备补发收场
 		// end（push-to-start 起卡与 App 上报 token 之间的竞态兜底）。
-		if err := s.cfg.Hub.RegisterApprovalLAToken(device, store.LAToken{
+		if err := s.cfg.Approval.RegisterApprovalLAToken(device, store.LAToken{
 			DaemonID: device.DaemonID, SessionID: req.SessionID,
 			ApprovalID: strings.TrimSpace(req.ApprovalID),
 			PushToken:  req.PushToken,
@@ -549,7 +507,7 @@ func (s *Server) handleFeatures(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, wire.FeaturesResponse{
-		Features: s.cfg.Hub.Features(),
+		Features: s.cfg.Features,
 		ServerTS: s.now().Unix(),
 	})
 }
@@ -594,7 +552,8 @@ func (s *Server) handleRendezvous(w http.ResponseWriter, r *http.Request) {
 
 	slot := s.cfg.Rendezvous.Park(device.ID, device.DaemonID)
 	defer slot.Close()
-	if err := s.cfg.Hub.SignalToDaemon(device.DaemonID, sig); err != nil {
+	// daemon 在场即入队（长轮询立即唤醒领取）；不在场 = 离线，即时 409。
+	if !s.cfg.Links.QueueSignal(device.DaemonID, sig) {
 		writeError(w, http.StatusConflict, "daemon_offline")
 		return
 	}
@@ -623,7 +582,7 @@ type decisionRequest struct {
 
 // handleDecisionREST 是 App 侧无需 WSS 的决策入口:LA 按钮(App Intent 进程)与
 // 通知快捷钮在网络在而 WSS 断连时的回落通道。语义与 WSS decision 完全一致
-// (first-wins、合成 close、daemon 离线则待补发),经 Hub.ApplyDeviceDecision 共路。
+// (first-wins、合成 close、daemon 离线则待补发),经审批引擎共路。
 func (s *Server) handleDecisionREST(w http.ResponseWriter, r *http.Request) {
 	device, ok := s.authDevice(r)
 	if !ok {
@@ -646,7 +605,7 @@ func (s *Server) handleDecisionREST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// originDeviceID = 这台设备自己：合成 close 的收场替换通知不再回给它。
-	status, err := s.cfg.Hub.ApplyDeviceDecision(device.DaemonID, strings.TrimSpace(req.ApprovalID), decision, choice, s.now().Unix(), device.ID)
+	status, err := s.cfg.Approval.ApplyDeviceDecision(device.DaemonID, strings.TrimSpace(req.ApprovalID), decision, choice, s.now().Unix(), device.ID)
 	if err != nil {
 		s.internal(w, "failed to apply decision", err)
 		return
@@ -708,7 +667,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			s.log.Warn("event envelope invalid (batch)", "daemon_id", daemon.ID,
 				"event_id", env.EventID, "err", err)
 		} else {
-			status = s.cfg.Hub.Ingest(r.Context(), daemon.ID, daemon.Tier, env)
+			status = s.cfg.Approval.Ingest(r.Context(), daemon.ID, daemon.Tier, env)
 		}
 		resp.Acks = append(resp.Acks, wire.Ack{
 			V: wire.Version, Kind: wire.KindAck, MsgID: id.New(),
@@ -734,23 +693,22 @@ func (s *Server) handleDaemonWait(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "rate limited")
 		return
 	}
-	now := s.now().Unix()
-	if now-daemon.LastSeenAt > 60 {
-		_ = s.cfg.Store.SetDaemonObservedIP(daemon.ID, s.ipOf(r), now)
-	}
+	// 在线副作用无节流：wait 节奏 2-4 次/min，写放大可忽略；且配对刚发生
+	// 时 LastSeenAt 太新，带节流会把首小时的 IP/在场时间戳漏掉。
+	_ = s.cfg.Store.SetDaemonObservedIP(daemon.ID, s.ipOf(r), s.now().Unix())
 	timeout := s.cfg.WaitTimeout
 	if raw := r.URL.Query().Get("timeout"); raw != "" {
 		if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs >= 1 {
 			timeout = min(time.Duration(secs)*time.Second, maxWaitTimeout)
 		}
 	}
-	wake, cancel := s.cfg.Hub.ParkWait(daemon.ID, timeout)
+	wake, cancel := s.cfg.Links.ParkWait(daemon.ID, timeout)
 	defer cancel()
 
 	collect := func() wire.WaitResponse {
 		resp := wire.WaitResponse{
 			ServerTS: s.now().Unix(),
-			Features: s.cfg.Hub.Features(),
+			Features: s.cfg.Features,
 		}
 		if items, err := s.cfg.Store.UndeliveredDecisions(daemon.ID, s.now().Unix()); err != nil {
 			s.log.Error("failed to read undelivered decisions", "daemon_id", daemon.ID, "err", err)
@@ -763,7 +721,7 @@ func (s *Server) handleDaemonWait(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
-		resp.Signals = s.cfg.Hub.TakeSignals(daemon.ID)
+		resp.Signals = s.cfg.Links.TakeSignals(daemon.ID)
 		return resp
 	}
 
@@ -864,16 +822,13 @@ func (s *Server) handleDaemonSignal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "device not bound")
 		return
 	}
-	// HTTP 会合优先(answer 在手机的请求响应里返回)。
+	// 完成挂起的 HTTP 会合(answer 在手机的请求响应里返回)；无挂起 = 该设备
+	// 不在收(202 受理无投递——hook 不重试 answer,手机侧重试窗兜底)。
 	if s.cfg.Rendezvous.Resolve(sig) {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	// legacy WS App 扇出(旧版 App)。
-	if err := s.cfg.Hub.SignalToApp(sig); err == nil {
-		w.WriteHeader(http.StatusNoContent)
-		return
-	}
+	s.log.Info("signal without parked rendezvous; accepted with no delivery", "daemon_id", daemon.ID, "device_id", sig.DeviceID)
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -952,7 +907,8 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 			s.internal(w, "failed to update tier", err)
 			return
 		}
-		s.cfg.Hub.KickDaemon(device.DaemonID)
+		// HTTP 每请求重鉴权并现读 tier，无缓存可踢（WS 时代此处 KickDaemon
+		// 是为了驱使连接重建刷新 Conn.Tier）。
 		s.log.Info("daemon tier updated", "daemon_id", device.DaemonID, "tier", tier)
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -969,9 +925,8 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, "failed to unbind device", err)
 		return
 	}
-	// 踢掉该设备的在线连接：防止已注销 device 的僵尸连接继续收事件。
-	s.cfg.Hub.KickDevice(device.ID)
-	// 收场该设备挂起中的直连会合请求（凭据已死，客户端无需响应码）。
+	// HTTP 无常驻连接可踢；收场该设备挂起中的直连会合请求（凭据已死，
+	// 客户端无需响应码）。
 	s.cfg.Rendezvous.CancelDevice(device.ID)
 	s.log.Info("device unbound", "device_id", device.ID, "daemon_id", device.DaemonID)
 	w.WriteHeader(http.StatusNoContent)
@@ -989,9 +944,9 @@ func (s *Server) handleDeleteDaemon(w http.ResponseWriter, r *http.Request) {
 		s.internal(w, "failed to revoke daemon", err)
 		return
 	}
-	// 级联删除后凭据已失效，踢掉 daemon 及其名下设备的全部在线连接。
-	s.cfg.Hub.KickDaemon(daemon.ID)
-	// 收场该 daemon 名下挂起中的直连会合请求。
+	// 级联删除后凭据已失效：收场其全部在途状态（挂起 wait 排空、信令
+	// 队列清空）与挂起中的直连会合请求。
+	s.cfg.Links.DropDaemon(daemon.ID)
 	s.cfg.Rendezvous.CancelDaemon(daemon.ID)
 	s.log.Info("daemon revoked", "daemon_id", daemon.ID)
 	w.WriteHeader(http.StatusNoContent)
@@ -1119,15 +1074,6 @@ func (w *statusWriter) WriteHeader(code int) {
 
 // Unwrap 让 http.ResponseController 能穿透包装取到底层连接。
 func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
-
-// Hijack 保证 WebSocket 升级不被日志中间件破坏。
-func (w *statusWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
-	hj, ok := w.ResponseWriter.(http.Hijacker)
-	if !ok {
-		return nil, nil, errors.New("server: underlying ResponseWriter does not support Hijack")
-	}
-	return hj.Hijack()
-}
 
 // Flush 透传给底层实现。
 func (w *statusWriter) Flush() {

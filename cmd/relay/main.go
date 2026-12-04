@@ -23,6 +23,8 @@ import (
 	"time"
 
 	"github.com/devpilot-app/apns/internal/apns"
+	"github.com/devpilot-app/apns/internal/approval"
+	"github.com/devpilot-app/apns/internal/daemonlink"
 	"github.com/devpilot-app/apns/internal/config"
 	"github.com/devpilot-app/apns/internal/deliver"
 	"github.com/devpilot-app/apns/internal/metrics"
@@ -33,7 +35,6 @@ import (
 	"github.com/devpilot-app/apns/internal/ratelimit"
 	"github.com/devpilot-app/apns/internal/server"
 	"github.com/devpilot-app/apns/internal/store"
-	"github.com/devpilot-app/apns/internal/wss"
 	"github.com/devpilot-app/apns/pkg/wire"
 )
 
@@ -157,7 +158,7 @@ func runServe(args []string) int {
 
 	// P4：APNs 投递。未配置凭据时降级为仅 WSS（App 在线仍可用）。
 	var (
-		notifier wss.Notifier
+		notifier approval.Notifier
 		apnsOK   func() error
 	)
 	if cfg.APNSEnabled() {
@@ -193,20 +194,10 @@ func runServe(args []string) int {
 		directFeatures = append(directFeatures, "stun="+cfg.STUNPublicAddr)
 	}
 
-	// HTTP 直连会合：App 的 offer 走 REST 进来挂起，answer 经 daemon 的
-	// WS 回流时在同一响应里返回。Hub 与 Server 必须共用同一注册表。
+	// HTTP 直连会合：App 的 offer 走 REST 进来挂起，answer 经 POST /v1/signal
+	// 回流时在同一响应里返回。Rendezvous 与 Links/Approval 必须共用同一实例。
 	rdv := rendezvous.New()
-
-	hub := wss.New(wss.Config{
-		Store:          st,
-		Logger:         logger,
-		Metrics:        m,
-		Notifier:       notifier,
-		Quota:          eng,
-		Now:            now,
-		DirectFeatures: directFeatures,
-		Rendezvous:     rdv,
-	})
+	links := daemonlink.New(daemonlink.Config{Logger: logger, Now: now})
 	// 防滥用:fail2ban 式封禁(BAN_ENABLED=false 或阈值为 0 关闭)+ 配对限流。
 	var bans *ratelimit.BanManager
 	if cfg.BanEnabled {
@@ -219,6 +210,17 @@ func runServe(args []string) int {
 	}
 	m.BansActive = bans.Active
 
+	// 审批状态机（Ingest/决策/合成 close/APNs 扇出）。
+	engine := approval.New(approval.Config{
+		Store:    st,
+		Logger:   logger,
+		Metrics:  m,
+		Notifier: notifier,
+		Quota:    eng,
+		Links:    links,
+		Now:      now,
+	})
+
 	ready := func() error {
 		if apnsOK == nil {
 			return nil
@@ -226,8 +228,9 @@ func runServe(args []string) int {
 		return apnsOK()
 	}
 	srv, err := server.New(server.Config{
-		Store: st, Hub: hub, Metrics: m, Logger: logger,
+		Store: st, Approval: engine, Links: links, Metrics: m, Logger: logger,
 		PublicBaseURL: cfg.PublicBaseURL, Now: now, Ready: ready,
+		Features:          directFeatures,
 		PairLimiter:       ratelimit.New(cfg.PairSessionLimit, time.Minute, now),
 		AttemptLimiter:    ratelimit.New(cfg.PairAttemptLimit, time.Minute, now),
 		Bans:              bans,
@@ -248,7 +251,7 @@ func runServe(args []string) int {
 		IdleTimeout:       120 * time.Second,
 	}
 	// 关停排空:daemon 长轮询挂起窗 25s,不排空会吃掉 Shutdown 的 10s 预算
-	httpSrv.RegisterOnShutdown(hub.DrainWaits)
+	httpSrv.RegisterOnShutdown(links.DrainWaits)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -268,7 +271,7 @@ func runServe(args []string) int {
 					logger.Warn("failed to clean up expired data", "err", err)
 				}
 				for _, p := range expired {
-					hub.SynthesizeClose(p, wire.CloseReasonExpired, "")
+					engine.SynthesizeClose(p, wire.CloseReasonExpired, "")
 				}
 			}
 		}

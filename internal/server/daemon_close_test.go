@@ -10,54 +10,40 @@ import (
 	"github.com/devpilot-app/apns/pkg/wire"
 )
 
-// TestDaemonCloseFlipsPendingAndResyncOmitsIt 钉 2026-11-28 真机滞卡案的 relay
-// 侧修复：daemon 自发 approval_closed 必须翻转 pending 状态——否则 /v1/pending、
-// resync pending[] 把已收场审批当 open，sweeper 到期还会补发 expired。
-func TestDaemonCloseFlipsPendingAndResyncOmitsIt(t *testing.T) {
+// TestDaemonCloseFlipsPendingAndReconciliationOmitsIt 钉 2026-11-28 真机滞卡案的
+// relay 侧修复：daemon 自发 approval_closed 必须翻转 pending 状态——否则
+// /v1/pending、对账 pending[] 把已收场审批当 open，sweeper 到期还会补发 expired。
+// 2b：ingest 走批量 HTTP 口；对账断言走 GET /v1/pending（WS resync 的等价物）。
+func TestDaemonCloseFlipsPendingAndReconciliationOmitsIt(t *testing.T) {
 	env := newTestEnv(t)
 	env.registerAndPair(t)
 
-	daemon := dial(t, env.ts, "/ws/daemon", env.cred)
-	hello(t, daemon, wire.Hello{
-		V: wire.Version, Kind: wire.KindHello, MsgID: "m_hd",
-		Role: wire.RoleDaemon, DaemonID: testDaemonID, TS: time.Now().Unix(),
-	})
-	app := dial(t, env.ts, "/ws/app", env.deviceCr)
-	hello(t, app, wire.Hello{
-		V: wire.Version, Kind: wire.KindHello, MsgID: "m_ha",
-		Role: wire.RoleApp, DeviceID: env.deviceID, TS: time.Now().Unix(),
-	})
-
 	approvalID := "apv_" + strings.Repeat("c", 26)
 	now := time.Now().Unix()
-	send(t, daemon, wire.Envelope{
+	required := wire.Envelope{
 		V: wire.Version, Kind: wire.KindEvent, MsgID: "m_req", EventID: "ev_req",
 		ApprovalID: approvalID, Type: wire.EventApprovalRequired, Agent: wire.AgentClaude,
 		DaemonID: testDaemonID, SessionID: "sess_close", TS: now,
 		Payload: wire.Payload{ToolName: "Bash", CommandSummary: "sed -i '' …"},
-	})
-	if ack, ok := recv(t, daemon).(*wire.Ack); !ok || ack.Status != wire.AckAccepted {
-		t.Fatalf("required ack = %+v", ack)
 	}
-
-	// 终端里答完：daemon 上报 cancelled 收场。
-	send(t, daemon, wire.Envelope{
+	closed := wire.Envelope{
 		V: wire.Version, Kind: wire.KindEvent, MsgID: "m_cls", EventID: "close-" + approvalID,
 		ApprovalID: approvalID, Type: wire.EventApprovalClosed, Agent: wire.AgentClaude,
 		DaemonID: testDaemonID, SessionID: "sess_close", TS: now + 10,
 		Payload: wire.Payload{ToolName: "Bash", CommandSummary: "sed -i '' …", StatusText: wire.CloseReasonCancelled},
-	})
-	if ack, ok := recv(t, daemon).(*wire.Ack); !ok || ack.Status != wire.AckAccepted {
-		t.Fatalf("closed ack = %+v", ack)
 	}
-	// App 在线时实时收到 required + closed 两条直播事件，先排空。
-	live1, ok := recv(t, app).(*wire.Envelope)
-	if !ok || live1.Type != wire.EventApprovalRequired {
-		t.Fatalf("live event 1 = %+v", live1)
+	resp, body := env.post(t, "/v1/events", wire.EventsRequest{Events: []wire.Envelope{required, closed}}, env.cred)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest HTTP %d: %s", resp.StatusCode, body)
 	}
-	live2, ok := recv(t, app).(*wire.Envelope)
-	if !ok || live2.Type != wire.EventApprovalClosed || live2.Payload.StatusText != wire.CloseReasonCancelled {
-		t.Fatalf("live event 2 = %+v", live2)
+	var out wire.EventsResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	for i, ack := range out.Acks {
+		if ack.Status != wire.AckAccepted {
+			t.Fatalf("ack[%d] = %s", i, ack.Status)
+		}
 	}
 
 	p, err := env.store.GetPending(approvalID)
@@ -65,34 +51,37 @@ func TestDaemonCloseFlipsPendingAndResyncOmitsIt(t *testing.T) {
 		t.Fatalf("pending row after daemon close: status=%q err=%v", p.Status, err)
 	}
 
-	// resync：pending[] 不再包含该审批；events 含 required + closed 两条。
-	send(t, app, wire.Resync{V: wire.Version, Kind: wire.KindResync, MsgID: "m_rs"})
-	rs, ok := recv(t, app).(*wire.ResyncResult)
-	if !ok {
-		t.Fatal("missing resync_result")
+	// 对账：pending[] 不再包含该审批；events 含 required + closed 两条。
+	resp, body = env.doXFF(t, http.MethodGet, "/v1/pending", nil, env.deviceCr, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pending HTTP %d: %s", resp.StatusCode, body)
+	}
+	var rs wire.ResyncResult
+	if err := json.Unmarshal(body, &rs); err != nil {
+		t.Fatal(err)
 	}
 	if len(rs.Pending) != 0 {
-		t.Fatalf("closed approval still in resync pending: %+v", rs.Pending)
+		t.Fatalf("closed approval still in reconciliation pending: %+v", rs.Pending)
 	}
 	if len(rs.Events) != 2 || rs.Events[1].Type != wire.EventApprovalClosed ||
 		rs.Events[1].EventID != "close-"+approvalID {
-		t.Fatalf("resync events = %+v", rs.Events)
+		t.Fatalf("reconciliation events = %+v", rs.Events)
 	}
 
 	// 手机迟到点击同一条审批：不作为新决策（App 端收到 expired ack）。
-	resp, body := env.post(t, "/v1/decisions",
+	resp, body = env.post(t, "/v1/decisions",
 		map[string]any{"approval_id": approvalID, "decision": "allow"}, env.deviceCr)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("late decision HTTP %d: %s", resp.StatusCode, body)
 	}
-	var out struct {
+	var st struct {
 		Status string `json:"status"`
 	}
-	if err := json.Unmarshal(body, &out); err != nil {
+	if err := json.Unmarshal(body, &st); err != nil {
 		t.Fatal(err)
 	}
-	if out.Status != string(wire.AckExpired) {
-		t.Fatalf("late decision status = %q (want expired)", out.Status)
+	if st.Status != string(wire.AckExpired) {
+		t.Fatalf("late decision status = %q (want expired)", st.Status)
 	}
 }
 
@@ -104,38 +93,30 @@ func TestLateLATokenForClosedApprovalTriggersRetroactiveEnd(t *testing.T) {
 	env := newTestEnvWithNotifier(t, n)
 	env.registerAndPair(t)
 
-	daemon := dial(t, env.ts, "/ws/daemon", env.cred)
-	hello(t, daemon, wire.Hello{
-		V: wire.Version, Kind: wire.KindHello, MsgID: "m_hd",
-		Role: wire.RoleDaemon, DaemonID: testDaemonID, TS: time.Now().Unix(),
-	})
-
 	approvalID := "apv_" + strings.Repeat("l", 26)
 	now := time.Now().Unix()
-	send(t, daemon, wire.Envelope{
+	required := wire.Envelope{
 		V: wire.Version, Kind: wire.KindEvent, MsgID: "m_req", EventID: "ev_req",
 		ApprovalID: approvalID, Type: wire.EventApprovalRequired, Agent: wire.AgentClaude,
 		DaemonID: testDaemonID, SessionID: "sess_late", TS: now,
 		Payload: wire.Payload{ToolName: "Read", CommandSummary: "/tmp/a.jpg"},
-	})
-	if ack, ok := recv(t, daemon).(*wire.Ack); !ok || ack.Status != wire.AckAccepted {
-		t.Fatalf("required ack = %+v", ack)
 	}
-	send(t, daemon, wire.Envelope{
+	closed := wire.Envelope{
 		V: wire.Version, Kind: wire.KindEvent, MsgID: "m_cls", EventID: "close-" + approvalID,
 		ApprovalID: approvalID, Type: wire.EventApprovalClosed, Agent: wire.AgentClaude,
 		DaemonID: testDaemonID, SessionID: "sess_late", TS: now + 5,
 		Payload: wire.Payload{ToolName: "Read", CommandSummary: "/tmp/a.jpg", StatusText: wire.CloseReasonCancelled},
-	})
-	if ack, ok := recv(t, daemon).(*wire.Ack); !ok || ack.Status != wire.AckAccepted {
-		t.Fatalf("closed ack = %+v", ack)
+	}
+	resp, body := env.post(t, "/v1/events", wire.EventsRequest{Events: []wire.Envelope{required, closed}}, env.cred)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("ingest HTTP %d: %s", resp.StatusCode, body)
 	}
 	// 第一腿：当时的 close 扇出（App 未上报 token，真机上是 zero-push，桩里
 	// 表现为一次 Notify 调用）。排空它。
 	<-n.ch
 
 	// App 迟到上报一审批一卡 token（锁屏 push-to-start 唤醒后 adopt 路径）。
-	resp, body := env.post(t, "/v1/la-tokens", map[string]any{
+	resp, body = env.post(t, "/v1/la-tokens", map[string]any{
 		"daemon_id": testDaemonID, "session_id": "sess_late",
 		"approval_id": approvalID, "push_token": "late-token-00", "event": "start",
 	}, env.deviceCr)
