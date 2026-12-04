@@ -744,7 +744,7 @@ func (s *Server) handleDaemonWait(w http.ResponseWriter, r *http.Request) {
 			timeout = min(time.Duration(secs)*time.Second, maxWaitTimeout)
 		}
 	}
-	wake, cancel := s.cfg.Hub.ParkWait(daemon.ID)
+	wake, cancel := s.cfg.Hub.ParkWait(daemon.ID, timeout)
 	defer cancel()
 
 	collect := func() wire.WaitResponse {

@@ -323,3 +323,44 @@ func TestSignalWithoutWaiter(t *testing.T) {
 		t.Fatalf("no waiter should 202: %d", resp.StatusCode)
 	}
 }
+
+// TestPresenceCoversParkWindow 挂起窗内 presence 恒 1：在场证明是「挂起
+// 本身」，按 park 开始 +5s 宽限判定会把 25s 挂起窗变成 20% 占空比——
+// rendezvous 会把在线 hook 误判离线（真机 2a 部署当晚实锤的 bug）。
+func TestPresenceCoversParkWindow(t *testing.T) {
+	env := newTestEnvOpts(t, testEnvOpts{WaitTimeout: 8 * time.Second})
+	env.registerAndPair(t)
+
+	done := make(chan int, 1)
+	go func() {
+		resp, _ := env.doXFF(t, http.MethodGet, "/v1/daemon/wait?timeout=8", nil, env.cred, "")
+		done <- resp.StatusCode
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for env.hub.HTTPDaemonsPresent() == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if env.hub.HTTPDaemonsPresent() != 1 {
+		t.Fatal("park 后 presence 应立即为 1")
+	}
+
+	// 7s 处采样：远超旧判据的 5s 宽限，但仍在挂起窗内——必须仍在场。
+	time.Sleep(7 * time.Second)
+	if env.hub.HTTPDaemonsPresent() != 1 {
+		t.Fatal("挂起窗内 presence 不得掉 0（占空比 bug 回归钉）")
+	}
+
+	select {
+	case code := <-done:
+		if code != http.StatusNoContent {
+			t.Fatalf("park 超时应 204: %d", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("wait never settled")
+	}
+	// 过期 + 宽限后掉 0（离线判定）。
+	time.Sleep(6 * time.Second)
+	if env.hub.HTTPDaemonsPresent() != 0 {
+		t.Fatal("挂起过期且超宽限后 presence 应为 0")
+	}
+}
