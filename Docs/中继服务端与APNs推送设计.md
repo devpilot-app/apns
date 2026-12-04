@@ -326,3 +326,53 @@ Binding Request/Success)由 `STUN_LISTEN` 启用、`STUN_PUBLIC_ADDR` 广播;
 降级矩阵:旧 relay(不认识 kind)= log-and-continue,信令静默丢弃;
 旧 hook/hello_ack 无 `direct` = App 不启用直连。**不存在部分兼容状态**:
 信令通了就整链可用,不通就如实报不可达。
+
+## 18. HTTP 传输:WSS 退役(2026-12-04,Stage 1 已落)
+
+WSS 上的十类用途核对结论:没有一项非 WebSocket 不可。App 侧整层连接管理
+(重连风暴/backoff/就绪闸是历史上最多 bug 的层)随 Stage 1 退役;daemon 侧
+在 Stage 2(2a 加法 → 2b 删除,闸门 = `devpilot_daemon_connections` 的 ws
+transport 归零)。`/ws/*` 两条路由在 Stage 1 保留(旧版 App 兼容 + hook e2e
+假 App 仍拨 `/ws/app`)。
+
+### 18.1 新端点(Stage 1,relay v0.8)
+
+| 端点 | 鉴权 | 契约 | 失败面 | 限流(每凭据身份) |
+|---|---|---|---|---|
+| `GET /v1/features` | device | `{"features":[…],"server_ts":N}`(=`hello_ack` 的 HTTP 等价物;契约向量 `testdata/http_contracts.json`) | 401/429 | 30/min |
+| `POST /v1/rendezvous` | device | 请求体 = offer `P2PSignal`,**响应体 = answer**(挂起 12s;一请求一响应共四跳,时延与 WSS 持平、冷启动少 2 RTT) | 400 坏信封/跨 daemon;**409 `daemon_offline`**(Mac 不在线,即时回执——WSS 时代静默丢包手机白等 10s 的根治);409 `superseded`(同设备新 offer 顶槽);504 `answer_timeout` | 20/10s |
+| `GET /v1/pending`(增强) | device | 原 `ResyncResult` + `Cache-Control: no-store`;节流 `TouchDevice`(60s)——在线副作用从 WSS 建连搬到对账请求 | 401/429 | 60/min |
+
+`internal/rendezvous`:挂起槽注册表。槽键 = `device_id`(answer 的 msg_id 每次
+new,不能当关联键);Close 幂等自摘槽;顶替在锁外收场。`onP2PSignal` 的
+daemon→app 分支先 `Resolve`(完成挂起的 HTTP 请求),未命中回落 legacy WS 扇出。
+Hub 与 Server **共用同一注册表实例**(main.go 装配)。
+
+**banGuard 豁免 409/504**:会合的预期业务结果(Mac 停机重试/answer 慢)不得
+计入 fail2ban——阈值 100 次/300s 对连续重试的直连很容易触顶。401/429 照旧计数。
+
+### 18.2 App 侧新形态(Stage 1)
+
+事件新鲜度 = 触发式对账(`GET /v1/pending?cursor=` 喂 `mergeResync`,游标/
+墓碑/账本全复用)+ 前台兜底轮询:
+- **主触发 = LA 接手/结束回调**(APNs 起卡受理后刻意不发 alert = 不变量 I1,
+  前台 `willPresent` 不触发——审批事件只经 LA/APNs 通道,回调就是精确信号);
+- 次触发:回前台、APNs didReceive、配对变更、网络恢复(NWPathMonitor);
+- 15s(有待决)/30s(空闲) jitter 轮询兜底;失败退避 2→60s。
+决策 REST 单路(`POST /v1/decisions`,relay 侧与旧 WS decision 共路 first-wins);
+`cloudChannelOwnsApprovals` = 配对 && 聚合可达性 `.ok`(仅最近一次对账成功才
+让本地审批卡让位——冷启动/在途/失败都归本地,2026-11-19 双卡案语义保留)。
+
+### 18.3 兼容矩阵与发布顺序
+
+| relay → 客户端 ↓ | ≤ v0.7 | v0.8(Stage 1) | v0.9(2a) | v0.10(2b) |
+|---|---|---|---|---|
+| App ≤ 旧(WS) | 全功能 | 全功能(WS 保留) | 全功能 | 降级:锁屏/REST 决策可用,前台收件箱停更 |
+| App v0.8 | 审批可用;直连报 relayTooOld | 全功能 | 全功能 | 全功能 |
+| hook ≤ v0.7(WS) | 全功能 | 全功能 | 全功能(WS 保留) | **不可用**(WAL 只进不出) |
+| hook v0.9(HTTP) | — | — | 全功能 | 全功能 |
+
+发布顺序:relay v0.8 部署 → 旧版 App 对新 relay 跑一遍审批(兼容证明)→
+App v0.8 发版。2a 加端点不删旧路 → hook 升级(cask)→ `transport="ws"` 指标
+归零 → 2b 删 `/ws/*`、Hub、`coder/websocket` 依赖、Caddy `flush_interval -1`
+(长轮询一次性写完,不再需要)。
