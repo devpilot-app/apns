@@ -497,3 +497,22 @@ App 付费墙。规格:
   `QUOTA_EXHAUSTED_NOTICE=0`(仅静音提示)。
 - 新 App / 旧 relay 混跑安全:旧 relay 不回 quota 字段,新 App 静默不展示;
   旧 App / 新 relay 混跑安全:quota 字段与 DEVPILOT_QUOTA category 被忽略。
+
+## 20. 云主机公网 IP:`payload.public_ip`(2026-12-05 定型,v0.12)
+
+EC2 等云服务器的网卡上只有 VPC 私有地址(公网 IP 是 Internet Gateway 的 1:1 NAT,
+不出现在任何网卡),`payload.host_ip` 在云上是 172.31.x 一类不可路由地址,App 收件箱
+按 IP 匹配不上、拨号必败。新增加性字段 `Payload.PublicIP`(json `public_ip`)。
+
+- **口径**:「可入站到达本机」的公网 IPv4。来源只有权威渠道——网卡直绑公网
+  (GCP/DO/Hetzner 等)或云实例元数据(hook v1 只做 AWS IMDS,`local-ipv4` 自证)。
+  **不用** relay 观测 IP(`Daemon.LastIP` 是出口观测)或 STUN 映射地址:那是出口地址,
+  NAT 网关 EIP / 路由器 WAN 口 / 代理出口都不是这台机器。
+- **平台闸**:hook 在 darwin 上整体跳过公网探测——Mac 一律只报内网地址(拍板:
+  远程到 Mac 走 Direct Link 打洞,不需要公网 IP)。
+- **LA 随卡走**:`CloudApprovalState.PublicIP`(json `publicIP`,omitempty)——锁屏卡
+  「Answer at Terminal」在收件箱没这张卡时只靠随卡线索路由。契约向量
+  `testdata/vectors/event_approval_required_cloud.json` + `cloud_approval_state.json`
+  的 `needs_you_cloud_host` case,与 iOS `TestsApp/Fixtures/Wire/` 逐字节同步。
+- **兼容**:加性字段,旧 daemon 不发、旧 relay 解码丢弃(落库走结构体重序列化,
+  所以**旧 relay 必须先升**)、旧 App 忽略;发布序 apns tag → hook bump → relay 部署 → App。

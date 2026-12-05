@@ -24,6 +24,29 @@
       }
     },
     {
+      "name": "needs_you_cloud_host",
+      "_comment": "v0.12.0 增量：云 daemon 上报公网 IP（publicIP）——云服务器没有 P2P 打洞，App 预填/拨号以它为准。Mac daemon 恒不落此键。",
+      "content_state": {
+        "title": "ip-172-31-42-119",
+        "toolName": "Bash",
+        "commandSummary": "sudo systemctl restart devpilot-hook",
+        "hostName": "ip-172-31-42-119",
+        "approvalId": "apv_01a20898-7246-7e07-9962-4747e37439f0",
+        "state": "needsYou",
+        "expiresAt": 1795442338,
+        "updatedAt": 1795440538,
+        "tmuxSession": "deploy",
+        "tmuxWindow": "0",
+        "tmuxPane": "%0",
+        "cwd": "/home/ubuntu/deploy",
+        "projectDir": "/home/ubuntu/deploy",
+        "hostIP": "172.31.42.119",
+        "publicIP": "52.95.10.7",
+        "user": "ubuntu",
+        "agent": "claude"
+      }
+    },
+    {
       "name": "needs_you_legacy_no_hints",
       "_comment": "旧 relay 载荷：没有路由线索，带并行审批计数徽标。新 App 必须照常解码。",
       "content_state": {

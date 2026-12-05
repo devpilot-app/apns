@@ -30,7 +30,11 @@ type CloudApprovalState struct {
 	ToolName       string `json:"toolName,omitempty"`
 	CommandSummary string `json:"commandSummary,omitempty"`
 	HostName       string `json:"hostName,omitempty"`
-	ApprovalID     string `json:"approvalId,omitempty"`
+	// PublicIP 是云 daemon 上报的公网 IPv4（与 Payload.PublicIP 同源）：
+	// 锁屏卡「Answer at Terminal」在收件箱还没有这张卡时只靠随卡线索
+	// 路由，公网 IP 必须随卡走。omitempty：Mac daemon 恒空不落键。
+	PublicIP   string `json:"publicIP,omitempty"`
+	ApprovalID string `json:"approvalId,omitempty"`
 	// Options 是选项型审批（AskUserQuestion）的候选标签：锁屏卡直接出
 	// 选项钮，不再只有 Approve/Deny 二值（2026-11-11 用户反馈）。旧 App
 	// 不解码该键，向后兼容。
@@ -157,6 +161,7 @@ func CloudApprovalStateFor(env Envelope, now int64) CloudApprovalState {
 		Cwd:         env.Payload.Cwd,
 		ProjectDir:  env.Payload.ProjectDir,
 		HostIP:      env.Payload.HostIP,
+		PublicIP:    env.Payload.PublicIP,
 		User:        env.Payload.User,
 		Agent:       string(env.Agent),
 	}

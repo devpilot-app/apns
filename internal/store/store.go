@@ -70,10 +70,12 @@ type Daemon struct {
 	// proentitlement 验 Apple 签名交易 JWS 后才落 pro;自建部署保持客户端
 	// 自声明直通(App 侧自建恒报 pro)。
 	Tier Tier `json:"tier,omitempty"`
-	// LastSeenAt 是 daemon 侧最近活跃时刻(WSS 建连/登记配对会话时刷新),TTL 清理依据。
+	// LastSeenAt 是 daemon 侧最近活跃时刻(HTTP wait 建轮询/登记配对会话时刷新),TTL 清理依据。
 	LastSeenAt int64 `json:"last_seen_at,omitempty"`
-	// LastIP 是 relay 从 WSS 连接观测到的源 IP(NAT 后公网地址,仅作路由提示;
-	// 内网直连匹配依赖 daemon 上报的 payload.host_ip)。WSS 建连时刷新。
+	// LastIP 是 relay 从 daemon 请求观测到的源 IP(出口地址,NAT 后公网,仅作
+	// 路由提示;内网直连匹配依赖 daemon 上报的 payload.host_ip,云主机可路由
+	// 地址见 payload.public_ip)。wait 端点在线副作用刷新(无节流,wait 节奏
+	// 本就 2-4 次/min)。
 	LastIP string `json:"last_ip,omitempty"`
 }
 

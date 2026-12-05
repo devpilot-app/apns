@@ -431,12 +431,14 @@ func TestCloudApprovalStateRoutingHints(t *testing.T) {
 		Type: EventApprovalRequired, ApprovalID: "apv_x", Agent: AgentClaude,
 		DaemonID: "dd_1", SessionID: "sess_1", ExpiresAt: 1000, TS: 100,
 		Payload: Payload{SessionTitle: "支付重构", TmuxSession: "0", TmuxWindow: "1",
-			TmuxPane: "%3", Cwd: "/repo/sub", ProjectDir: "/repo", HostIP: "10.0.0.5", User: "eric"},
+			TmuxPane: "%3", Cwd: "/repo/sub", ProjectDir: "/repo", HostIP: "10.0.0.5",
+			PublicIP: "52.95.10.7", User: "eric"},
 	}
 	st := CloudApprovalStateFor(env, 200)
 	if st.TmuxSession != "0" || st.TmuxWindow != "1" || st.TmuxPane != "%3" ||
 		st.Cwd != "/repo/sub" || st.ProjectDir != "/repo" ||
-		st.HostIP != "10.0.0.5" || st.User != "eric" || st.Agent != "claude" {
+		st.HostIP != "10.0.0.5" || st.PublicIP != "52.95.10.7" ||
+		st.User != "eric" || st.Agent != "claude" {
 		t.Fatalf("路由线索透传不符: %+v", st)
 	}
 	bare, err := json.Marshal(CloudApprovalStateFor(Envelope{
@@ -445,7 +447,7 @@ func TestCloudApprovalStateRoutingHints(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{"tmuxSession", "tmuxWindow", "tmuxPane", "cwd", "projectDir", "hostIP", "user", "agent"} {
+	for _, key := range []string{"tmuxSession", "tmuxWindow", "tmuxPane", "cwd", "projectDir", "hostIP", "publicIP", "user", "agent"} {
 		if strings.Contains(string(bare), `"`+key+`"`) {
 			t.Fatalf("空路由线索 %q 不应落键: %s", key, bare)
 		}

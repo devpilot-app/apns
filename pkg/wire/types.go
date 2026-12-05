@@ -166,6 +166,12 @@ type Payload struct {
 	// HostIP 是 daemon 尽力探测的内网 IPv4（默认路由接口首个非环回地址），
 	// App 用于主机匹配与一键补建预填。
 	HostIP string `json:"host_ip,omitempty"`
+	// PublicIP 是云 daemon 上报的「可入站到达本机」公网 IPv4（仅云服务器：
+	// 网卡直绑公网或云实例元数据，口径见 hook 侧探测；Mac 平台闸恒空不报
+	// ——远程到 Mac 走 P2P 打洞，不需要这个字段）。App 用于主机匹配、
+	// 一键补建预填与拨号地址择优。加性字段：旧 daemon 不发、旧 relay/
+	// App 解码忽略，零影响。v0.12.0 增量。
+	PublicIP string `json:"public_ip,omitempty"`
 	// TmuxSession 是审批发生时所在 tmux 会话名（tmux display-message -p '#S'），
 	// App 用于直进/attach 对应会话。
 	TmuxSession string `json:"tmux_session,omitempty"`

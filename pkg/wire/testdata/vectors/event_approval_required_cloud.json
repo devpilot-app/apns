@@ -1,0 +1,30 @@
+{
+  "v": 1,
+  "kind": "event",
+  "msg_id": "0192f0c4-0000-7000-8000-000000000011",
+  "event_id": "0192f0c4-0000-7000-8000-000000000012",
+  "approval_id": "apv_mfrggzdfmztwq2lknnwg23tpqc",
+  "type": "approval_required",
+  "agent": "claude",
+  "daemon_id": "dd_01J9Z8K4T3M2N1P0Q7R6S5T4V3",
+  "session_id": "sess_01J9Z8K4T3M2N1P0Q7R6S5T4V3",
+  "seq": 2048,
+  "expires_at": 1760771800,
+  "payload": {
+    "title": "部署网关",
+    "session_title": "部署网关",
+    "tool_name": "Bash",
+    "command_summary": "sudo systemctl restart devpilot-hook",
+    "input_digest": "9f2c1a7b3d4e5f61",
+    "hostname": "ip-172-31-42-119",
+    "host_ip": "172.31.42.119",
+    "public_ip": "52.95.10.7",
+    "user": "ubuntu",
+    "cwd": "/home/ubuntu/deploy",
+    "project_dir": "/home/ubuntu/deploy",
+    "tmux_session": "deploy",
+    "tmux_window": "0",
+    "tmux_pane": "%0"
+  },
+  "ts": 1760770000
+}
