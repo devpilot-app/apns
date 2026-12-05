@@ -110,6 +110,26 @@ type PairingSession struct {
 	CredHash   string `json:"cred_hash"`
 	ExpiresAt  int64  `json:"expires_at"`
 	CreatedAt  int64  `json:"created_at"`
+	// HostHints 是 daemon 在建会话时自报的主机身份线索,App 兑换后用来
+	// 判断「这台主机是否已建过」并预填新建主机表单。只在兑换那一刻有用,
+	// 所以挂在会话上而不是 Daemon 记录——后者会长存并进 admin 全库快照。
+	// 全部 omitempty:旧 hook 不发即空。用指针——omitempty 对结构体值无效,
+	// 值类型会让旧 hook 的会话也序列化出 "host_hints":{}。
+	HostHints *PairingHostHints `json:"host_hints,omitempty"`
+}
+
+// PairingHostHints 是配对握手里 daemon 自报的主机线索。地址是**自报**的,
+// relay 只做形状校验(见 server.handlePairingSession),不保证可达。
+type PairingHostHints struct {
+	// HostIP 是内网 IPv4(网卡上的 RFC1918 地址)。
+	HostIP string `json:"host_ip,omitempty"`
+	// PublicIP 是「可入站到达本机」的公网 IPv4——仅云服务器上报(网卡直绑
+	// 公网或云实例元数据),口径同 wire.Payload.PublicIP。
+	PublicIP string `json:"public_ip,omitempty"`
+	// Hostname 是内核主机名(路由名,非展示名)。
+	Hostname string `json:"hostname,omitempty"`
+	// User 是 hook 进程的用户名。
+	User string `json:"user,omitempty"`
 }
 
 // Device 是一台已配对的 iPhone。
@@ -345,8 +365,13 @@ func (s *Store) VerifyDaemon(id, secret string) (Daemon, bool) {
 // 的设备行(单配对时代的换绑机语义,防旧 App 凭据被覆盖后旧机器照发幽灵横幅);
 // true 时保留——同一台手机同时绑定多台开发机(多主机支持)。无论取值,
 // 同 DaemonID 的旧设备行驱逐无条件保留:一台开发机只绑一台现役手机。
-func (s *Store) Pair(codeHash string, device Device, tier Tier, now int64, keepOtherDaemons bool) (Daemon, Device, error) {
+//
+// 第三个返回值是配对会话携带的主机线索(daemon 自报,见 PairingHostHints);
+// 配对码在此一次性焚毁,线索只能在同一事务里带出来。旧 hook 的会话没有
+// 线索时返回 nil。
+func (s *Store) Pair(codeHash string, device Device, tier Tier, now int64, keepOtherDaemons bool) (Daemon, Device, *PairingHostHints, error) {
 	var daemon Daemon
+	var hints *PairingHostHints
 	err := s.db.Update(func(tx *bolt.Tx) error {
 		codes := tx.Bucket(bucketCodes)
 		raw := codes.Get([]byte(codeHash))
@@ -357,6 +382,7 @@ func (s *Store) Pair(codeHash string, device Device, tier Tier, now int64, keepO
 		if err := json.Unmarshal(raw, &ps); err != nil {
 			return err
 		}
+		hints = ps.HostHints
 		if now > ps.ExpiresAt {
 			_ = codes.Delete([]byte(codeHash))
 			return ErrCodeExpired
@@ -411,7 +437,10 @@ func (s *Store) Pair(codeHash string, device Device, tier Tier, now int64, keepO
 		}
 		return codes.Delete([]byte(codeHash))
 	})
-	return daemon, device, err
+	if err != nil {
+		hints = nil
+	}
+	return daemon, device, hints, err
 }
 
 // Device 读取一台设备。

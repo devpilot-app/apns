@@ -72,7 +72,7 @@ func setupStore(t *testing.T, apnsToken string) (*store.Store, store.Device) {
 		ID: "dv_0123456789abcdef", CredHash: pairing.SecretHash(strings.Repeat("s", 32)),
 		APNSToken: apnsToken, Name: "iPhone",
 	}
-	if _, _, err := s.Pair(pairing.CodeHash(testCode), dev, store.TierFree, testNow, false); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash(testCode), dev, store.TierFree, testNow, false); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.Device(dev.ID)
@@ -1498,7 +1498,7 @@ func TestQuotaChargedPerDevice(t *testing.T) {
 		ID: "dv_0123456789abcdef_2", CredHash: pairing.SecretHash(strings.Repeat("t", 32)),
 		APNSToken: "apns-token-2", Name: "iPad",
 	}
-	if _, _, err := s.Pair(pairing.CodeHash(code2), dev2, store.TierFree, testNow, true); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash(code2), dev2, store.TierFree, testNow, true); err != nil {
 		t.Fatal(err)
 	}
 	dev2, err := s.Device(dev2.ID)

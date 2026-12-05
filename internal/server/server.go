@@ -209,6 +209,28 @@ type pairingSessionRequest struct {
 	DaemonCredHash string `json:"daemon_cred_hash"`
 	DaemonName     string `json:"daemon_name"`
 	ExpiresAt      int64  `json:"expires_at"`
+	// 主机线索(daemon 自报,v0.13 加性字段;旧 hook 不发即空)。App 兑换后据此
+	// 判断「这台主机是否已建过」并预填新建主机表单——此前握手里只有一个
+	// 展示名,App 只能把它当地址填(云服务器上是不可路由的内部主机名)。
+	HostIP   string `json:"host_ip,omitempty"`
+	PublicIP string `json:"public_ip,omitempty"`
+	Hostname string `json:"hostname,omitempty"`
+	User     string `json:"user,omitempty"`
+}
+
+// maxHostHintRunes 是主机名/用户名线索的长度上限(沿用展示名口径)。
+const maxHostHintRunes = maxNameRunes
+
+// ipv4Literal 校验并规范化一个自报的 IPv4 线索:非 IPv4 字面量返回空串。
+// 地址由 daemon 自报且 App 会把用户密码发往该地址的 sshd,形状必须严格——
+// 拒绝主机名、IPv6、带端口/掩码的写法与一切非字面量形态。
+func ipv4Literal(raw string) string {
+	raw = strings.TrimSpace(raw)
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.To4() == nil || ip.String() != raw {
+		return ""
+	}
+	return raw
 }
 
 func (s *Server) handlePairingSession(w http.ResponseWriter, r *http.Request) {
@@ -238,6 +260,19 @@ func (s *Server) handlePairingSession(w http.ResponseWriter, r *http.Request) {
 		name = "devpilot-daemon"
 	}
 
+	// 主机线索只做形状规整,不合规则的值静默丢弃而不是拒绝整个会话:线索是
+	// 尽力而为的预填依据,旧 hook/异常环境下的坏值不该让配对失败。
+	hints := store.PairingHostHints{
+		HostIP:   ipv4Literal(req.HostIP),
+		PublicIP: ipv4Literal(req.PublicIP),
+		Hostname: truncateRunes(strings.TrimSpace(req.Hostname), maxHostHintRunes),
+		User:     truncateRunes(strings.TrimSpace(req.User), maxHostHintRunes),
+	}
+	var hintsPtr *store.PairingHostHints
+	if hints != (store.PairingHostHints{}) {
+		hintsPtr = &hints
+	}
+
 	// 已注册的 daemon 轮换凭据时必须证明持有旧凭据，防止他人抢占 daemon_id。
 	if _, err := s.cfg.Store.Daemon(req.DaemonID); err == nil {
 		if _, ok := s.authDaemon(r); !ok {
@@ -256,6 +291,7 @@ func (s *Server) handlePairingSession(w http.ResponseWriter, r *http.Request) {
 		CredHash:   req.DaemonCredHash,
 		ExpiresAt:  req.ExpiresAt,
 		CreatedAt:  now,
+		HostHints:  hintsPtr,
 	}); err != nil {
 		s.internal(w, "failed to register pairing session", err)
 		return
@@ -330,7 +366,7 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		APNSEnv:   apnsEnv,
 		Name:      name,
 	}
-	daemon, _, err := s.cfg.Store.Pair(pairing.CodeHash(canonicalCode(req.Code)), device, tier, now, req.KeepOtherDaemons)
+	daemon, _, hostHints, err := s.cfg.Store.Pair(pairing.CodeHash(canonicalCode(req.Code)), device, tier, now, req.KeepOtherDaemons)
 	switch {
 	case errors.Is(err, store.ErrCodeExpired):
 		writeError(w, http.StatusGone, "pairing code expired")
@@ -344,14 +380,31 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	}
 	s.log.Info("device paired", "daemon_id", daemon.ID, "device_id", deviceID, "device_name", name, "tier", tier)
 	// tier 回显实际落库档位:验签部署上客户端声称 pro 被降 free 时可对齐
-	writeJSON(w, http.StatusCreated, map[string]any{
+	resp := map[string]any{
 		"device_id":         deviceID,
 		"device_credential": pairing.DeviceCredential(deviceID, secret),
 		"daemon_id":         daemon.ID,
 		"daemon_name":       daemon.Name,
 		"tier":              string(tier),
 		"server_ts":         now,
-	})
+	}
+	// 主机线索(daemon 自报)随兑换响应带回。旧 hook 的会话没有线索 → 整组
+	// 键不发,旧 App 忽略未知键、新 App 对旧 relay 解出 nil。
+	if hostHints != nil {
+		if hostHints.HostIP != "" {
+			resp["host_ip"] = hostHints.HostIP
+		}
+		if hostHints.PublicIP != "" {
+			resp["public_ip"] = hostHints.PublicIP
+		}
+		if hostHints.Hostname != "" {
+			resp["hostname"] = hostHints.Hostname
+		}
+		if hostHints.User != "" {
+			resp["user"] = hostHints.User
+		}
+	}
+	writeJSON(w, http.StatusCreated, resp)
 }
 
 // resolveTier Pro 档位收据闸(唯一裁决点,pair 与 token 改档共用):

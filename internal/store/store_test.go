@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -51,11 +52,80 @@ func pairDeviceTier(t *testing.T, s *Store, code string, tier Tier) (Daemon, Dev
 		t.Fatal(err)
 	}
 	d := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secret), Name: "iPhone"}
-	daemon, device, err := s.Pair(pairing.CodeHash(code), d, tier, testNow, false)
+	daemon, device, _, err := s.Pair(pairing.CodeHash(code), d, tier, testNow, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return daemon, device
+}
+
+// TestPairCarriesHostHints 配对会话携带的主机线索在兑换时被带出——配对码在
+// Pair 里一次性焚毁,线索只能在同一事务里带出来。旧会话(无线索)解出 nil。
+// 线索挂在会话而非 Daemon 记录上:后者长存且会进 admin 全库快照。
+func TestPairCarriesHostHints(t *testing.T) {
+	s := newStore(t)
+	secret := "0123456789abcdef0123456789abcdef"
+	hash := pairing.SecretHash(secret)
+	hints := PairingHostHints{
+		HostIP: "172.31.42.119", PublicIP: "52.95.10.7",
+		Hostname: "ip-172-31-42-119", User: "ubuntu",
+	}
+	if err := s.RegisterPairingSession(PairingSession{
+		CodeHash: pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), DaemonID: "dd_cloud",
+		DaemonName: "ip-172-31-42-119", CredHash: hash, ExpiresAt: testNow + 900,
+		CreatedAt: testNow, HostHints: &hints,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dev := Device{ID: "dv_1", CredHash: "h", Name: "iPhone"}
+	_, _, got, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), dev, TierFree, testNow, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || *got != hints {
+		t.Fatalf("兑换应带出主机线索,得到 %+v", got)
+	}
+
+	// 线索不落进 Daemon 记录(不留长存副本)。
+	d, err := s.Daemon("dd_cloud")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if d.Name != "ip-172-31-42-119" || d.ID != "dd_cloud" {
+		t.Fatalf("Daemon 记录既有字段受影响: %+v", d)
+	}
+
+	// 旧 hook 的会话(无线索)→ nil。
+	seedPairing(t, s, "ABCDEFGHIJKLMNOPQRSTUV", "dd_legacy")
+	_, _, legacy, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"),
+		Device{ID: "dv_2", CredHash: "h"}, TierFree, testNow, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if legacy != nil {
+		t.Fatalf("无线索的旧会话应解出 nil,得到 %+v", legacy)
+	}
+}
+
+// TestPairingSessionLegacyJSONDecodes 存量 bbolt 里的旧会话没有 host_hints 键,
+// 解码后必须是 nil 指针(不是空结构体)——handlePair 据此决定整组键不发。
+func TestPairingSessionLegacyJSONDecodes(t *testing.T) {
+	var ps PairingSession
+	if err := json.Unmarshal([]byte(`{"code_hash":"x","daemon_id":"dd_1","daemon_name":"mac",`+
+		`"cred_hash":"h","expires_at":1,"created_at":1}`), &ps); err != nil {
+		t.Fatal(err)
+	}
+	if ps.HostHints != nil {
+		t.Fatalf("旧会话应解出 nil,得到 %+v", ps.HostHints)
+	}
+	// 无线索的会话序列化时不落 host_hints 键(omitempty 对结构体值无效,故用指针)。
+	raw, err := json.Marshal(PairingSession{CodeHash: "x", DaemonID: "dd_1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "host_hints") {
+		t.Fatalf("无线索会话不应序列化出 host_hints: %s", raw)
+	}
 }
 
 func TestPairingFlow(t *testing.T) {
@@ -79,7 +149,7 @@ func TestPairingFlow(t *testing.T) {
 	}
 
 	// 配对码一次性。
-	if _, _, err := s.Pair(pairing.CodeHash(code), device, TierFree, testNow, false); err != ErrCodeInvalid {
+	if _, _, _, err := s.Pair(pairing.CodeHash(code), device, TierFree, testNow, false); err != ErrCodeInvalid {
 		t.Fatalf("reused pairing code err = %v", err)
 	}
 }
@@ -88,7 +158,7 @@ func TestPairingExpired(t *testing.T) {
 	s := newStore(t)
 	code := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 	seedPairing(t, s, code, "dd_0123456789abcdef0123456789abcdef")
-	if _, _, err := s.Pair(pairing.CodeHash(code), Device{ID: "dv_x", CredHash: "h"}, TierFree, testNow+901, false); err != ErrCodeExpired {
+	if _, _, _, err := s.Pair(pairing.CodeHash(code), Device{ID: "dv_x", CredHash: "h"}, TierFree, testNow+901, false); err != ErrCodeExpired {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -784,7 +854,7 @@ func TestPairSupersedesForeignDeviceSameToken(t *testing.T) {
 	}
 	old := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secretA),
 		Name: "iPhone", APNSToken: "tok-iphone"}
-	if _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), old, TierFree, testNow, false); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), old, TierFree, testNow, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -796,7 +866,7 @@ func TestPairSupersedesForeignDeviceSameToken(t *testing.T) {
 	}
 	fresh := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secretB),
 		Name: "iPhone", APNSToken: "tok-iphone"}
-	if _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"), fresh, TierFree, testNow, false); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"), fresh, TierFree, testNow, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -820,7 +890,7 @@ func TestPairKeepsOtherTokens(t *testing.T) {
 	secretA, _ := pairing.NewSecret()
 	other := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secretA),
 		Name: "iPad", APNSToken: "tok-ipad"}
-	if _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), other, TierFree, testNow, false); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), other, TierFree, testNow, false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -829,7 +899,7 @@ func TestPairKeepsOtherTokens(t *testing.T) {
 	secretB, _ := pairing.NewSecret()
 	fresh := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secretB),
 		Name: "iPhone", APNSToken: "tok-iphone"}
-	if _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"), fresh, TierFree, testNow, false); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"), fresh, TierFree, testNow, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := s.VerifyDevice(other.ID, secretA); !ok {
@@ -852,7 +922,7 @@ func TestPairKeepsOtherDaemonsWhenRequested(t *testing.T) {
 	}
 	first := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secretA),
 		Name: "iPhone", APNSToken: "tok-iphone"}
-	if _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), first, TierFree, testNow, true); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), first, TierFree, testNow, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -864,7 +934,7 @@ func TestPairKeepsOtherDaemonsWhenRequested(t *testing.T) {
 	}
 	second := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secretB),
 		Name: "iPhone", APNSToken: "tok-iphone"}
-	if _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"), second, TierFree, testNow, true); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"), second, TierFree, testNow, true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -892,7 +962,7 @@ func TestPairKeepFlagStillSupersedesSameDaemon(t *testing.T) {
 	}
 	old := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secretA),
 		Name: "iPhone", APNSToken: "tok-iphone"}
-	if _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), old, TierFree, testNow, true); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUVWXYZ"), old, TierFree, testNow, true); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PutLAToken(LAToken{DeviceID: old.ID, DaemonID: daemonID,
@@ -908,7 +978,7 @@ func TestPairKeepFlagStillSupersedesSameDaemon(t *testing.T) {
 	}
 	fresh := Device{ID: pairing.NewDeviceID(), CredHash: pairing.SecretHash(secretB),
 		Name: "iPhone", APNSToken: "tok-iphone"}
-	if _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"), fresh, TierFree, testNow, true); err != nil {
+	if _, _, _, err := s.Pair(pairing.CodeHash("ABCDEFGHIJKLMNOPQRSTUV"), fresh, TierFree, testNow, true); err != nil {
 		t.Fatal(err)
 	}
 

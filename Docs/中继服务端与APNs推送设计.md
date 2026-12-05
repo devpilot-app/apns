@@ -516,3 +516,26 @@ EC2 等云服务器的网卡上只有 VPC 私有地址(公网 IP 是 Internet Ga
   的 `needs_you_cloud_host` case,与 iOS `TestsApp/Fixtures/Wire/` 逐字节同步。
 - **兼容**:加性字段,旧 daemon 不发、旧 relay 解码丢弃(落库走结构体重序列化,
   所以**旧 relay 必须先升**)、旧 App 忽略;发布序 apns tag → hook bump → relay 部署 → App。
+
+## 21. 配对握手携带主机线索(2026-12-05 定型,v0.13)
+
+配对成功后 App 弹「Add host?」,表单里能自动填的只有一个机器**展示名**,还被当成
+地址填进 Host 字段——云服务器上是不可路由的内部主机名(`ip-172-31-42-119`),用户
+必须手动改成公网 IP。根因是配对握手这条链路上从来没有地址信息。
+
+- **协议**:`POST /v1/pairing/sessions` 增加性字段 `host_ip / public_ip / hostname /
+  user`(daemon 自报);`POST /v1/pair` 响应带回。旧 hook 不发即空,旧 App 忽略。
+- **存储**:线索挂在 `PairingSession` 上,**不进 `Daemon` 记录**——只在兑换那一刻有
+  用,没必要长存并进 admin 全库快照。`store.Pair` 改为四返回值(多一个
+  `*PairingHostHints`):配对码在事务里一次性焚毁,线索只能同事务带出。
+- **校验**(`server.handlePairingSession`):新 daemon_id 建会话免鉴权,线索形状必须
+  严格——两个 IP 用 `ipv4Literal`(只收 IPv4 字面量,拒主机名/IPv6/端口/掩码),
+  hostname/user 仿展示名 `truncateRunes`。不合规则的值**静默丢弃**而非拒绝会话:
+  线索是尽力而为的预填依据,坏值不该让配对失败。
+- **安全口径**:地址是 daemon **自报**的,relay 只验形状不保证可达;App 会把用户密码
+  发往该地址的 sshd,所以 App 侧落档前还要再验一次 IP 字面量。
+- **判重由 App 负责**(relay 不参与):只有强证据(`pairedDaemonID` 相等或 `public_ip`
+  精确命中)才静默跳过;内网 IP / 历史地址 / 主机名只算弱证据,照常进表单——漏判只是
+  多看一次表单,误判是绑错机器。
+- `omitempty` 对结构体值无效,`HostHints` 用指针:值类型会让旧 hook 的会话也序列化出
+  `"host_hints":{}`。

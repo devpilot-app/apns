@@ -300,6 +300,136 @@ func TestPairingRotationRequiresAuth(t *testing.T) {
 	}
 }
 
+// pairingHintsJSON 解析兑换响应里的主机线索(缺失键 = 空串)。
+type pairingHintsJSON struct {
+	DeviceID  string `json:"device_id"`
+	HostIP    string `json:"host_ip"`
+	PublicIP  string `json:"public_ip"`
+	Hostname  string `json:"hostname"`
+	User      string `json:"user"`
+	RawHasKey map[string]json.RawMessage
+}
+
+func decodePairingHints(t *testing.T, body []byte) pairingHintsJSON {
+	t.Helper()
+	var out pairingHintsJSON
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatal(err)
+	}
+	out.RawHasKey = map[string]json.RawMessage{}
+	_ = json.Unmarshal(body, &out.RawHasKey)
+	return out
+}
+
+// registerHintsAndPair 以给定主机线索登记配对会话并兑换,返回兑换响应体。
+func registerHintsAndPair(t *testing.T, env *testEnv, code string, hints map[string]any) []byte {
+	t.Helper()
+	body := map[string]any{
+		"code": code, "daemon_id": testDaemonID,
+		"daemon_cred_hash": pairing.SecretHash(testSecret),
+		"daemon_name":      "ip-172-31-42-119",
+		"expires_at":       time.Now().Add(10 * time.Minute).Unix(),
+	}
+	for k, v := range hints {
+		body[k] = v
+	}
+	if resp, b := env.post(t, "/v1/pairing/sessions", body, ""); resp.StatusCode != http.StatusCreated {
+		t.Fatalf("register pairing session HTTP %d: %s", resp.StatusCode, b)
+	}
+	resp, respBody := env.post(t, "/v1/pair", map[string]any{
+		"code": code, "apns_token": "fake-token", "device_name": "iPhone",
+	}, "")
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("pair HTTP %d: %s", resp.StatusCode, respBody)
+	}
+	return respBody
+}
+
+// TestPairingHostHintsRoundTrip 主机线索随配对握手带到兑换响应——云服务器
+// 上 App 据此预填可路由地址(此前只有一个不可路由的内部主机名)。
+func TestPairingHostHintsRoundTrip(t *testing.T) {
+	env := newTestEnv(t)
+	env.cred = pairing.DaemonCredential(testDaemonID, testSecret)
+	body := registerHintsAndPair(t, env, testCode, map[string]any{
+		"host_ip": "172.31.42.119", "public_ip": "52.95.10.7",
+		"hostname": "ip-172-31-42-119", "user": "ubuntu",
+	})
+	got := decodePairingHints(t, body)
+	if got.HostIP != "172.31.42.119" || got.PublicIP != "52.95.10.7" ||
+		got.Hostname != "ip-172-31-42-119" || got.User != "ubuntu" {
+		t.Fatalf("主机线索未随兑换响应带回: %+v", got)
+	}
+	if got.DeviceID == "" {
+		t.Fatalf("既有字段不得受影响: %s", body)
+	}
+}
+
+// TestPairingHostHintsLegacyOmitted 旧 hook 不发线索:会话照常 201、兑换照常
+// 成功,且响应**整组键不发**(而不是发空串——旧 App 忽略未知键,新 App 解出 nil)。
+func TestPairingHostHintsLegacyOmitted(t *testing.T) {
+	env := newTestEnv(t)
+	env.cred = pairing.DaemonCredential(testDaemonID, testSecret)
+	body := registerHintsAndPair(t, env, testCode, nil)
+	got := decodePairingHints(t, body)
+	for _, key := range []string{"host_ip", "public_ip", "hostname", "user"} {
+		if _, present := got.RawHasKey[key]; present {
+			t.Fatalf("旧 hook 的会话不应带线索键 %q: %s", key, body)
+		}
+	}
+}
+
+// TestPairingHostHintsSanitized 自报线索的形状校验:两个 IP 必须是 IPv4 字面量,
+// 主机名/用户名限长。不合规则的值**静默丢弃**而不是拒绝整个会话——线索是
+// 尽力而为的预填依据,App 会把用户密码发往该地址的 sshd,形状必须严格。
+func TestPairingHostHintsSanitized(t *testing.T) {
+	env := newTestEnv(t)
+	env.cred = pairing.DaemonCredential(testDaemonID, testSecret)
+	code := "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	body := registerHintsAndPair(t, env, code, map[string]any{
+		"host_ip":   "not-an-ip",
+		"public_ip": "52.95.10.7:22", // 带端口 → 非字面量
+		"hostname":  strings.Repeat("h", 200),
+		"user":      "  ubuntu  ",
+	})
+	got := decodePairingHints(t, body)
+	if _, present := got.RawHasKey["host_ip"]; present {
+		t.Fatalf("非 IPv4 字面量应被丢弃: %s", body)
+	}
+	if _, present := got.RawHasKey["public_ip"]; present {
+		t.Fatalf("带端口的地址应被丢弃: %s", body)
+	}
+	if n := len([]rune(got.Hostname)); n != maxHostHintRunes {
+		t.Fatalf("hostname 应截断到 %d,实际 %d", maxHostHintRunes, n)
+	}
+	if got.User != "ubuntu" {
+		t.Fatalf("user 应 trim,得到 %q", got.User)
+	}
+}
+
+// TestIpv4LiteralShapes 钉 ipv4Literal 的边界:IPv4 字面量原样放行;主机名、
+// IPv6、带端口/掩码、前后空白、非规范写法(前导零)一律拒。
+func TestIpv4LiteralShapes(t *testing.T) {
+	cases := map[string]string{
+		"52.95.10.7":       "52.95.10.7",
+		"172.31.42.119":    "172.31.42.119",
+		"  10.0.0.5  ":     "10.0.0.5",
+		"ip-172-31-42-119": "",
+		"::1":              "",
+		"2001:db8::1":      "",
+		"52.95.10.7:22":    "",
+		"52.95.10.0/24":    "",
+		"052.95.10.7":      "",
+		"52.95.10":         "",
+		"":                 "",
+		"999.1.1.1":        "",
+	}
+	for in, want := range cases {
+		if got := ipv4Literal(in); got != want {
+			t.Errorf("ipv4Literal(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestHealthAndMetrics(t *testing.T) {
 	env := newTestEnv(t)
 	for path, want := range map[string]int{
