@@ -278,7 +278,12 @@ type ResyncResult struct {
 	NextCursor string     `json:"next_cursor,omitempty"`
 	// Quota 是日配额快照（加性，v0.11+）；日闸关闭时缺席。
 	Quota *PushQuota `json:"quota,omitempty"`
-	TS    int64      `json:"ts"`
+	// Tier 是 daemon 当前档位（"free"|"pro"，加性，v0.14+）。官方托管部署
+	//（quota 引擎在场）恒附带、不受日闸开关约束——档位是事实，quota 是
+	// 政策。App 据此识别「本地 Pro × 服务端 free」的档位不同步；旧 relay
+	// 缺键，客户端 decodeIfPresent。
+	Tier string `json:"tier,omitempty"`
+	TS   int64  `json:"ts"`
 }
 
 // MaxP2PSignalBody 是 p2p_signal Body 的长度上限。候选清单量级极小

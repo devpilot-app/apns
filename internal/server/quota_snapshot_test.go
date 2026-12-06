@@ -85,3 +85,48 @@ func TestPendingOmitsQuotaWhenLimitZeroOrNoEngine(t *testing.T) {
 		t.Fatalf("limit 0: quota must be absent, got %+v", result.Quota)
 	}
 }
+
+// —— tier 快照(2026-12-06) ——
+
+// tier 与 quota 同以引擎在场为官方托管部署标志,但 tier 是档位事实、不受
+// 日闸开关约束:free/pro 跟随 daemon 档位,limit=0 时 quota 缺席而 tier 照发。
+func TestPendingCarriesTierFreeAndPro(t *testing.T) {
+	eng := quota.New(quota.Config{QuotaDailyFree: 10, QuotaDailyPro: 3000})
+	env := newTestEnvFull(t, nil, eng)
+	env.registerAndPair(t)
+
+	if result := getPending(t, env); result.Tier != "free" {
+		t.Fatalf("tier = %q, want free", result.Tier)
+	}
+	if err := env.store.SetDaemonTier(testDaemonID, store.TierPro, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	if result := getPending(t, env); result.Tier != "pro" {
+		t.Fatalf("tier = %q, want pro", result.Tier)
+	}
+}
+
+// 日闸关闭(limit=0):quota 缺席,tier 照发——App 的档位不同步横幅不能因
+// 运维关闸而失明。
+func TestPendingCarriesTierWhenDailyGateOff(t *testing.T) {
+	eng := quota.New(quota.Config{QuotaDailyFree: 0, QuotaDailyPro: 0})
+	env := newTestEnvFull(t, nil, eng)
+	env.registerAndPair(t)
+
+	result := getPending(t, env)
+	if result.Quota != nil {
+		t.Fatalf("limit 0: quota must be absent, got %+v", result.Quota)
+	}
+	if result.Tier != "free" {
+		t.Fatalf("tier = %q, want free (gate-off must not hide tier)", result.Tier)
+	}
+}
+
+// 无引擎(自建部署):tier 与 quota 一并缺席。
+func TestPendingOmitsTierWithoutQuotaEngine(t *testing.T) {
+	env := newTestEnv(t)
+	env.registerAndPair(t)
+	if result := getPending(t, env); result.Tier != "" {
+		t.Fatalf("no engine: tier must be absent, got %q", result.Tier)
+	}
+}

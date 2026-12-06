@@ -347,7 +347,13 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid tier (empty or free|pro)")
 		return
 	}
-	tier = s.resolveTier(tier, req.ProJWS)
+	name := truncateRunes(strings.TrimSpace(req.DeviceName), maxNameRunes)
+	if name == "" {
+		name = "iPhone"
+	}
+	// device_name 先算好再进档位闸:拒收 WARN 在 Pair 落库前发生,拿不到
+	// daemon_id,用设备侧字段定位(2026-12-05 排障教训:WARN 无 id 归不了因)。
+	tier, _, _ = s.resolveTier(tier, req.ProJWS, "device_name", name)
 	now := s.now().Unix()
 	secret, err := pairing.NewSecret()
 	if err != nil {
@@ -355,10 +361,6 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deviceID := pairing.NewDeviceID()
-	name := truncateRunes(strings.TrimSpace(req.DeviceName), maxNameRunes)
-	if name == "" {
-		name = "iPhone"
-	}
 	device := store.Device{
 		ID:        deviceID,
 		CredHash:  pairing.SecretHash(secret),
@@ -407,25 +409,38 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, resp)
 }
 
-// resolveTier Pro 档位收据闸(唯一裁决点,pair 与 token 改档共用):
+// resolveTier Pro 档位收据闸(pair 与 token 升档共用的唯一裁决点):
 // 验签部署上自报 pro 必须持有 Apple 签名的有效交易 JWS;缺失/失败降 free
-// 并记日志。free 恒放行(降档永远不该被挡);verifier 为 nil(自建)直通。
-func (s *Server) resolveTier(claimed store.Tier, proJWS string) store.Tier {
+// 并记结构化日志(logFields 由调用方补 daemon/device 上下文——pair 在
+// Store.Pair 之前拿不到 daemon_id,传 device 侧字段;2026-12-05 排障确认
+// WARN 无 id 是拒收归因的最大障碍)。free 恒放行(降档永远不该被挡);
+// verifier 为 nil(自建)直通。结果同时落 devpilot_pro_receipt_total 指标。
+func (s *Server) resolveTier(claimed store.Tier, proJWS string, logFields ...any) (store.Tier, *proentitlement.Entitlement, proentitlement.Reason) {
 	if s.cfg.ProVerifier == nil || claimed != store.TierPro {
-		return claimed
+		return claimed, nil, proentitlement.ReasonNone
 	}
 	if strings.TrimSpace(proJWS) == "" {
-		s.log.Warn("pro tier claimed without receipt, downgrading to free")
-		return store.TierFree
+		s.cfg.Metrics.IncProReceipt(string(proentitlement.ReasonMissing), "missing")
+		s.log.Warn("pro tier claimed without receipt, downgrading to free",
+			append([]any{"reason", string(proentitlement.ReasonMissing)}, logFields...)...)
+		return store.TierFree, nil, proentitlement.ReasonMissing
 	}
 	ent, err := s.cfg.ProVerifier.Verify(proJWS)
 	if err != nil {
-		s.log.Warn("pro receipt verification failed, downgrading to free", "err", err)
-		return store.TierFree
+		reason := proentitlement.ReasonOf(err)
+		s.cfg.Metrics.IncProReceipt(string(reason), "rejected")
+		s.log.Warn("pro receipt verification failed, downgrading to free",
+			append([]any{"reason", string(reason), "err", err}, logFields...)...)
+		return store.TierFree, nil, reason
 	}
+	metricReason := "none"
+	if ent.InGracePeriod {
+		metricReason = "grace"
+	}
+	s.cfg.Metrics.IncProReceipt(metricReason, "verified")
 	s.log.Info("pro receipt verified",
-		"product_id", ent.ProductID, "environment", ent.Environment)
-	return store.TierPro
+		append([]any{"product_id", ent.ProductID, "environment", ent.Environment, "grace", ent.InGracePeriod}, logFields...)...)
+	return store.TierPro, &ent, proentitlement.ReasonNone
 }
 
 // ---------- WebSocket ----------
@@ -547,10 +562,13 @@ func (s *Server) handlePending(w http.ResponseWriter, r *http.Request) {
 	if next > 0 {
 		result.NextCursor = strconv.FormatInt(next, 10)
 	}
-	// 日配额快照（加性字段）：App 据此展示当日用量/触顶与升级入口。自建
-	// 部署不传引擎、或日闸关闭（limit<=0）时整个字段缺席——客户端零感知。
+	// 档位 + 日配额快照(加性字段):App 据此展示当日用量/触顶与升级入口,
+	// 并以 tier 识别「本地 Pro × 服务端 free」的档位不同步(2026-12-06)。
+	// tier 与 quota 同以引擎在场为官方托管部署标志,但 tier 不受日闸开关
+	// 约束——档位是事实,quota 是政策(limit=0 时 quota 缺席、tier 照发)。
 	if s.cfg.Quota != nil {
 		if daemon, err := s.cfg.Store.Daemon(device.DaemonID); err == nil {
+			result.Tier = string(daemon.Tier)
 			if used, limit, resetAt := s.cfg.Quota.PushUsage(daemon.Tier, device.DaemonID); limit > 0 {
 				result.Quota = &wire.PushQuota{Used: used, Limit: limit, ResetAt: resetAt}
 			}
@@ -944,10 +962,7 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid apns_env (production|sandbox)")
 		return
 	}
-	// 档位刷新:订阅到期降 free / 续费升 pro,配额随之收敛,不需要重新扫码。
-	// 先校验再写库(避免 token 已改、tier 非法时的半提交);改档后踢 daemon
-	// 连接——quota 按 Conn.Tier 结算、建连时缓存,daemon 秒级退避重连后
-	// 即刻按新档生效。
+	// 先校验再动库:非法 tier 400 时 token 也不写(参数级错误全拒)。
 	var tier store.Tier
 	if req.Tier != "" {
 		var ok bool
@@ -955,20 +970,31 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid tier")
 			return
 		}
-		// 验签部署上升 pro 须过收据闸。与 pair 不同,这里不静默降级而是
-		// 422:客户端在「权益同步」语义下需要知道升档没成(好下次再收敛);
-		// 422 不写任何库(token/tier 都不碰),客户端静默容错,时机再试。
-		if s.cfg.ProVerifier != nil && tier == store.TierPro &&
-			s.resolveTier(tier, req.ProJWS) != store.TierPro {
-			writeError(w, http.StatusUnprocessableEntity, "pro tier requires a valid receipt")
-			return
-		}
 	}
+	// 先写 token 再裁档位(2026-12-06 语义变更):验签失败只挡档位,不连坐
+	// APNs token——收据被拒的 Pro 用户(账单宽限期/环境白名单误伤)仍要能
+	// 完成 token 轮换与重装自愈,连坐会让他们在 410 剪枝后彻底收不到推送。
+	// 升 pro 被拒时 422 带 machine-readable reason(与 resolveTier 的 WARN
+	// 同源),客户端据此 settled(同一 JWS 不重试)。
 	if err := s.cfg.Store.UpdateDeviceAPNSToken(device.ID, token, apnsEnv, s.now().Unix()); err != nil {
 		s.internal(w, "failed to update APNs token", err)
 		return
 	}
 	if req.Tier != "" {
+		// 验签部署上升 pro 须过收据闸。与 pair 的「静默降级」不同,这里是
+		// 422:客户端在「权益同步」语义下需要知道升档没成(好下次再收敛)。
+		// token 已先行落库,422 只表示档位未变。
+		if s.cfg.ProVerifier != nil && tier == store.TierPro {
+			applied, _, reason := s.resolveTier(tier, req.ProJWS,
+				"daemon_id", device.DaemonID, "device_id", device.ID, "path", "token")
+			if applied != store.TierPro {
+				writeJSON(w, http.StatusUnprocessableEntity, map[string]string{
+					"error":  "pro tier requires a valid receipt",
+					"reason": string(reason),
+				})
+				return
+			}
+		}
 		if err := s.cfg.Store.SetDaemonTier(device.DaemonID, tier, s.now().Unix()); err != nil {
 			s.internal(w, "failed to update tier", err)
 			return
@@ -1176,11 +1202,11 @@ func (s *Server) banGuard(next http.Handler) http.Handler {
 			// token 不得把部署机自己 IP 灌进封禁表(自打 DEAD)。
 			return
 		}
-		// 409/504 不计失败：直连会合的 daemon_offline / superseded /
-		// answer_timeout 是预期业务结果（Mac 停机、手机重试、answer 慢），
-		// 不是认证异常——计入会把正常用户的 IP 灌进封禁表（100 次/300s
-		// 对连续重试的直连很容易触顶）。401/429 等照旧计数。
-		if sw.status >= 400 && sw.status != http.StatusConflict && sw.status != http.StatusGatewayTimeout {
+		// 409/504/422 不计失败：直连会合的 daemon_offline / superseded /
+		// answer_timeout 与档位收据 422 都是预期业务结果（Mac 停机、手机重试、
+		// answer 慢、收据被拒等下次同步收敛）——计入会把正常用户的 IP 灌进
+		// 封禁表（100 次/300s 对连续重试的直连很容易触顶）。401/429 等照旧计数。
+		if sw.status >= 400 && sw.status != http.StatusConflict && sw.status != http.StatusGatewayTimeout && sw.status != http.StatusUnprocessableEntity {
 			s.cfg.Bans.RecordFailure(key)
 		}
 	})

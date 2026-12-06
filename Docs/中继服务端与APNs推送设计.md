@@ -488,6 +488,29 @@ App 付费墙。规格:
 `TestsApp/Fixtures/Wire/` 逐字节同步);旧 `resync_result.json` 验证无该字段
 的兼容解码。
 
+### 19.6 档位收据闸加固(2026-12-06,v0.14)
+
+- **账单宽限期**:验签器解析 JWS payload 的 `gracePeriodExpiresDate`,
+  `expiresDate` 已过但宽限未过 → 放行(`outcome=verified,reason=grace`)。
+  Apple 语义下宽限期内用户仍 entitled,拒绝会把付费用户降进免费 10 条/日。
+  该键非宽限期恒为 null(2026-12-06 实测),不放大过期收据的有效期;仅在
+  App Store Connect 开启 Billing Grace Period 时才有实际影响。
+- **422 不连坐 token**:`/v1/devices/token` 升 pro 被拒时 APNs token 与
+  `apns_env` 先行落库,422 body 带 `reason` 细分类;`banGuard` 对 422 豁免。
+- **`tier` 下发**:`ResyncResult.Tier`(`omitempty`,v0.14+),quota 引擎在场
+  恒附带、不受日闸开关约束——App 据此识别「本地 Pro × 服务端 free」并出
+  修复横幅。向量 `resync_result_tier_pro.json`(`resync_result_quota.json`
+  保持「quota 有 tier 无」形状,钉新 App × 旧 relay 兼容)。
+- **观测**:`devpilot_pro_receipt_total{reason,outcome}`;收据 WARN 带
+  `reason` + `daemon_id/device_id/path`。告警:`outcome="rejected"` 且
+  `reason="environment"` 持续上升 = 环境白名单误伤真实购买。
+- **Xcode 本地 StoreKit Testing 收据(2026-12-06 实测解码)**:header
+  `kid=Apple_Xcode_Key`,x5c 仅 1 张自签证书(`CN=StoreKit Testing in Xcode`),
+  payload `environment=Xcode`——验签器在「x5c 链过短」处即拒,落
+  `reason=malformed`(不是 chain/environment)。开发者在 Xcode 内购买的 Pro
+  被官方 relay 判 free 属设计使然;真沙盒验收用 App 的 `DevPilot-Sandbox`
+  scheme。
+
 ### 19.5 部署注意
 
 - 存量部署 `.env` 若仍钉 `QUOTA_EXEMPT_APPROVAL_PUSHES=1`,改 0(或删行)必须与

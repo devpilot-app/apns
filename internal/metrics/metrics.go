@@ -11,12 +11,13 @@ import (
 
 // Metrics 收集 relay 的计数器。
 type Metrics struct {
-	events    sync.Map // type -> *atomic.Int64
-	decisions sync.Map // decision|status -> *atomic.Int64
-	pushes    sync.Map // kind|status -> *atomic.Int64
-	quota     sync.Map // kind -> *atomic.Int64
-	resyncs   atomic.Int64
-	dedupHits atomic.Int64
+	events      sync.Map // type -> *atomic.Int64
+	decisions   sync.Map // decision|status -> *atomic.Int64
+	pushes      sync.Map // kind|status -> *atomic.Int64
+	quota       sync.Map // kind -> *atomic.Int64
+	proReceipts sync.Map // reason|outcome -> *atomic.Int64
+	resyncs     atomic.Int64
+	dedupHits   atomic.Int64
 
 	// Gauges 由 server 注入，避免 metrics 反向依赖 store。
 	DaemonConns func() int
@@ -55,6 +56,14 @@ func (m *Metrics) IncPush(kind, status string) {
 // 不加 per-daemon label:基数风险,排障走结构化日志。
 func (m *Metrics) IncQuotaRejected(kind string) { inc(&m.quota, kind) }
 
+// IncProReceipt 记录一次 Pro 收据裁决结果。reason 为细粒度原因
+// (proentitlement.Reason 闭合取值,verified 时 grace/none 两态),
+// outcome ∈ verified|rejected|missing。
+// 不加 per-daemon label:基数风险,排障走结构化日志(WARN 带 daemon/device id)。
+func (m *Metrics) IncProReceipt(reason, outcome string) {
+	inc(&m.proReceipts, reason+"|"+outcome)
+}
+
 // Render 输出 Prometheus 文本格式。
 func (m *Metrics) Render() string {
 	var b strings.Builder
@@ -75,6 +84,9 @@ func (m *Metrics) Render() string {
 
 	b.WriteString("# HELP devpilot_quota_rejected_total Requests rejected by quota\n# TYPE devpilot_quota_rejected_total counter\n")
 	writeCounters(&b, "devpilot_quota_rejected_total", "kind", &m.quota)
+
+	b.WriteString("# HELP devpilot_pro_receipt_total Pro receipt verification outcomes\n# TYPE devpilot_pro_receipt_total counter\n")
+	writeTwoLabels(&b, "devpilot_pro_receipt_total", "reason", "outcome", &m.proReceipts)
 
 	if m.DaemonConns != nil {
 		b.WriteString("# HELP devpilot_daemon_connections Online daemon connections (WebSocket)\n# TYPE devpilot_daemon_connections gauge\n")
@@ -138,6 +150,21 @@ func writePushes(b *strings.Builder, m *sync.Map) {
 		}
 		fmt.Fprintf(b, "devpilot_apns_pushes_total{kind=%q,status=%q} %d\n",
 			parts[0], parts[1], v.(*atomic.Int64).Load())
+	}
+}
+
+// writeTwoLabels 输出「key = label1值|label2值」复合键的计数器
+// (与 writePushes 同款拆分;缺分隔符的键跳过)。
+func writeTwoLabels(b *strings.Builder, name, label1, label2 string, m *sync.Map) {
+	keys := collectKeys(m)
+	for _, k := range keys {
+		v, _ := m.Load(k)
+		parts := strings.SplitN(k, "|", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		fmt.Fprintf(b, "%s{%s=%q,%s=%q} %d\n",
+			name, label1, parts[0], label2, parts[1], v.(*atomic.Int64).Load())
 	}
 }
 

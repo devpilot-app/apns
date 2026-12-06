@@ -51,8 +51,14 @@ type Config struct {
 // Entitlement 验签通过后的权益事实。
 type Entitlement struct {
 	ProductID   string
-	ExpiresDate *time.Time // 订阅到期;nil=买断(无到期概念)
-	Environment string
+	ExpiresDate *time.Time // 订阅到期(原始语义);nil=买断(无到期概念)
+	// GracePeriodExpiresDate 是账单宽限期终点(Apple JWS payload 的
+	// gracePeriodExpiresDate);仅当本次放行依赖宽限期时在场。
+	GracePeriodExpiresDate *time.Time
+	// InGracePeriod 表示放行依据是宽限期而非订阅期(expiresDate 已过、
+	// gracePeriodExpiresDate 未过)——Apple 语义下宽限期内用户仍 entitled。
+	InGracePeriod bool
+	Environment   string
 }
 
 // Verifier 并发安全(AppleRootCA-G3 只读)。
@@ -177,11 +183,12 @@ func (v *Verifier) Verify(jws string) (Entitlement, error) {
 
 	// —— payload 裁决 ——
 	var payload struct {
-		BundleID       string `json:"bundleId"`
-		ProductID      string `json:"productId"`
-		Environment    string `json:"environment"`
-		ExpiresDate    *int64 `json:"expiresDate"`
-		RevocationDate *int64 `json:"revocationDate"`
+		BundleID               string `json:"bundleId"`
+		ProductID              string `json:"productId"`
+		Environment            string `json:"environment"`
+		ExpiresDate            *int64 `json:"expiresDate"`
+		RevocationDate         *int64 `json:"revocationDate"`
+		GracePeriodExpiresDate *int64 `json:"gracePeriodExpiresDate"`
 	}
 	payloadJSON, err := decodeSegment(parts[1])
 	if err != nil {
@@ -191,18 +198,18 @@ func (v *Verifier) Verify(jws string) (Entitlement, error) {
 		return Entitlement{}, errInvalid("bad payload json")
 	}
 	if payload.BundleID != v.bundleID {
-		return Entitlement{}, errRejected("bundleId mismatch")
+		return Entitlement{}, errRejected(ReasonBundle, "bundleId mismatch")
 	}
 	if !v.products[payload.ProductID] {
-		return Entitlement{}, errRejected("productId not in pro allowlist")
+		return Entitlement{}, errRejected(ReasonProduct, "productId not in pro allowlist")
 	}
 	env := strings.ToUpper(strings.TrimSpace(payload.Environment))
 	if !v.envs[env] {
-		return Entitlement{}, errRejected("environment " + env + " not allowed")
+		return Entitlement{}, errRejected(ReasonEnvironment, "environment "+env+" not allowed")
 	}
 	if payload.RevocationDate != nil && *payload.RevocationDate > 0 {
-		// 退款撤销:Apple 原生语义,撤销即失效
-		return Entitlement{}, errRejected("transaction revoked")
+		// 退款撤销:Apple 原生语义,撤销即失效(判定在 expiry 之前——宽限不覆盖撤销)
+		return Entitlement{}, errRejected(ReasonRevoked, "transaction revoked")
 	}
 	ent := Entitlement{
 		ProductID:   payload.ProductID,
@@ -210,10 +217,23 @@ func (v *Verifier) Verify(jws string) (Entitlement, error) {
 	}
 	if payload.ExpiresDate != nil && *payload.ExpiresDate > 0 {
 		exp := time.UnixMilli(*payload.ExpiresDate)
-		if !exp.After(v.now()) {
-			return Entitlement{}, errRejected("subscription expired")
-		}
 		ent.ExpiresDate = &exp
+		if !exp.After(v.now()) {
+			// 订阅期已过:仅当账单宽限期(续费扣款失败后 Apple 保留服务的窗口,
+			// JWS payload 的 gracePeriodExpiresDate)仍在前才放行。该键在非宽限
+			// 期为 null(2026-12-06 StoreKit Testing 收据实测),只有携带未来时刻才
+			// 生效——过期收据不因此获得额外有效期。前提:App Store Connect 为该
+			// App 开启了 Billing Grace Period(默认关)。
+			if payload.GracePeriodExpiresDate != nil && *payload.GracePeriodExpiresDate > 0 {
+				grace := time.UnixMilli(*payload.GracePeriodExpiresDate)
+				if grace.After(v.now()) {
+					ent.GracePeriodExpiresDate = &grace
+					ent.InGracePeriod = true
+					return ent, nil
+				}
+			}
+			return Entitlement{}, errRejected(ReasonExpired, "subscription expired")
+		}
 	}
 	// ExpiresDate 为空 = 买断(Non-Consumable 无到期概念),白名单已限定产品
 	return ent, nil
@@ -224,7 +244,10 @@ func decodeSegment(seg string) ([]byte, error) {
 	return base64.RawURLEncoding.DecodeString(seg)
 }
 
-// 错误分类:仅用于日志归因与测试断言,HTTP 对外统一 400 文案。
+// 错误分类:Category 是粗分类(仅用于日志归因与既有测试断言);Reason 是
+// 机器可读的细粒度原因,随 422 body 与 devpilot_pro_receipt_total 指标下发
+// ——运营靠它区分「TestFlight 用户被环境白名单误伤(reason=environment)」
+// 与「订阅到期(reason=expired)」,App 据此决定重试与横幅文案。
 type errCategory string
 
 const (
@@ -234,23 +257,53 @@ const (
 	errCatRejected  errCategory = "rejected"
 )
 
+// Reason 机器可读的细粒度裁决原因。闭合取值(勿动态拼):
+// none=未做裁决(verifier 缺席/自报非 pro);missing=自报 pro 未附 JWS;
+// 其余与 Apple JWS payload 裁决一一对应。
+type Reason string
+
+const (
+	ReasonNone        Reason = "none"
+	ReasonMissing     Reason = "missing"
+	ReasonMalformed   Reason = "malformed"
+	ReasonChain       Reason = "chain"
+	ReasonSignature   Reason = "signature"
+	ReasonBundle      Reason = "bundle"
+	ReasonProduct     Reason = "product"
+	ReasonEnvironment Reason = "environment"
+	ReasonRevoked     Reason = "revoked"
+	ReasonExpired     Reason = "expired"
+)
+
 type jwsError struct {
-	cat errCategory
-	msg string
+	cat    errCategory
+	reason Reason
+	msg    string
 }
 
 func (e jwsError) Error() string { return "proentitlement: " + string(e.cat) + ": " + e.msg }
 
-func errInvalid(msg string) error   { return jwsError{errCatInvalid, msg} }
-func errChain(msg string) error     { return jwsError{errCatChain, msg} }
-func errSignature(msg string) error { return jwsError{errCatSignature, msg} }
-func errRejected(msg string) error  { return jwsError{errCatRejected, msg} }
+func errInvalid(msg string) error   { return jwsError{errCatInvalid, ReasonMalformed, msg} }
+func errChain(msg string) error     { return jwsError{errCatChain, ReasonChain, msg} }
+func errSignature(msg string) error { return jwsError{errCatSignature, ReasonSignature, msg} }
+func errRejected(reason Reason, msg string) error {
+	return jwsError{errCatRejected, reason, msg}
+}
 
-// Category 供日志/测试归类失败原因。
+// Category 供日志/测试归类失败原因(粗分类,向后兼容既有断言)。
 func Category(err error) errCategory {
 	var je jwsError
 	if errors.As(err, &je) {
 		return je.cat
 	}
 	return ""
+}
+
+// ReasonOf 提取细粒度原因;非 jwsError(理论不可达)回落 malformed。
+func ReasonOf(err error) Reason {
+	var je jwsError
+	if errors.As(err, &je) && je.reason != "" {
+		return je.reason
+	}
+	return ReasonMalformed
 }

@@ -852,8 +852,35 @@ func TestBanMiddleware(t *testing.T) {
 	}
 }
 
-func TestMetricsToken(t *testing.T) {
-	env := newTestEnvOpts(t, testEnvOpts{MetricsToken: "s3cret"})
+// 422 是预期业务结果(档位收据被拒,客户端 settled 等下次同步收敛),
+// 不计入封禁失败——否则自动补投的正常用户 IP 会被灌进封禁表(2026-12-06)。
+func TestBanIgnoresUnprocessableEntity(t *testing.T) {
+	bans := ratelimit.NewBanManager(ratelimit.BanConfig{Threshold: 3, Window: time.Minute, TTL: time.Hour})
+	fx := buildProFixture(t)
+	env := newTestEnvOpts(t, testEnvOpts{Bans: bans, TrustedProxyCount: 1, ProVerifier: fx.verifier})
+	env.registerAndPair(t)
+
+	const ip = "203.0.113.11"
+	for range 5 {
+		resp, _ := env.doXFF(t, http.MethodPost, "/v1/devices/token",
+			map[string]any{"apns_token": "tok", "tier": "pro"}, env.deviceCr, ip)
+		if resp.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("receipt-less upgrade should 422: %d", resp.StatusCode)
+		}
+	}
+	if bans.Active() != 0 {
+		t.Fatalf("422s must not ban, got %d active bans", bans.Active())
+	}
+	// 对照:401 照旧计数(3 次即封)。
+	for range 3 {
+		env.doXFF(t, http.MethodGet, "/v1/features", nil, "bogus", ip)
+	}
+	if bans.Active() != 1 {
+		t.Fatalf("401s must still ban, got %d active bans", bans.Active())
+	}
+}
+
+func TestMetricsToken(t *testing.T) {	env := newTestEnvOpts(t, testEnvOpts{MetricsToken: "s3cret"})
 	resp, _ := env.doXFF(t, http.MethodGet, "/metrics", nil, "", "")
 	if resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("missing token should 401: %d", resp.StatusCode)

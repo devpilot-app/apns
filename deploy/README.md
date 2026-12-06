@@ -168,10 +168,45 @@ automatically):
 > `Production` — and never re-add `RESET_TIERS_ON_BOOT` once real members
 > exist: it wipes every daemon tier on boot.
 
-Verification failure semantics: pairing never fails on tier — an unverifiable
-pro claim silently pairs as free (response echoes the applied `tier`);
-`/v1/devices/token` upgrading to pro without a valid receipt returns 422 and
-writes nothing (token included), so the client retries on its next sync.
+Verification failure semantics (2026-12-06): pairing never fails on tier — an
+unverifiable pro claim silently pairs as free (response echoes the applied
+`tier`). `/v1/devices/token` upgrading to pro without a valid receipt returns
+**422 with a machine-readable `reason`** (`missing|malformed|chain|signature|
+bundle|product|environment|revoked|expired`) and leaves the tier untouched —
+but the APNs token and `apns_env` **are persisted first**, so a rejected-receipt
+Pro user can still rotate tokens / reinstall without losing push entirely.
+Clients treat 422 as settled for that JWS. `/banGuard` does not count 422
+toward IP bans (expected business result).
+
+Billing grace period (2026-12-06): the verifier accepts a receipt whose
+`expiresDate` has passed while `gracePeriodExpiresDate` (Apple's billing-grace
+window, JWS payload field) carries a future date — Apple keeps subscribers
+entitled during grace, so rejecting them would downgrade paying users to the
+10/day free quota. `outcome=verified,reason=grace` on
+`devpilot_pro_receipt_total` marks these acceptances. The field is only
+honored when it carries a future date (observed as `null` outside a grace
+period on StoreKit Testing receipts), so a lapsed receipt gains no extra
+validity from it. Note this only matters if Billing Grace Period is enabled
+for the app in App Store Connect.
+
+Purchases made while running from Xcode (StoreKit Testing) never verify here,
+by design: those receipts carry a single self-signed certificate
+(`CN=StoreKit Testing in Xcode`, `environment=Xcode`) and are rejected at the
+`x5c` length check — they show up as `reason="malformed"`, **not**
+`reason="environment"`. Use the app's `DevPilot-Sandbox` scheme with a Sandbox
+Apple Account to test the real receipt path.
+
+`GET /v1/pending` additionally returns `tier` ("free"|"pro") whenever the
+quota engine is present (official deployment), independent of the daily gate
+— the app uses it to detect a "locally Pro × relay free" desync and surface a
+repair banner instead of failing silently (the 2026-12-05 incident: an
+Xcode-StoreKit-Testing purchase kept a real user on free quota with zero UI
+signal).
+
+Alert condition to watch: `devpilot_pro_receipt_total{outcome="rejected",
+reason="environment"}` climbing means the environment allowlist is rejecting
+real purchases (e.g. `JWS_ALLOWED_ENVIRONMENTS` tightened while TestFlight
+IAP still lives in Sandbox).
 
 Not in scope (documented hardening backlog): OCSP revocation checks for the
 Apple signing chain, and a per-`transactionId` binding ledger (one receipt

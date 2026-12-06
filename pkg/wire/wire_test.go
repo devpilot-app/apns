@@ -674,3 +674,32 @@ func TestResyncResultQuotaOmitEmpty(t *testing.T) {
 		}
 	}
 }
+
+// TestResyncResultTierOmitEmpty tier 快照的加性语义(v0.14):空串时字段整个
+// 缺席(旧 App 解码零感知、自建部署不带);非空时原样下发,且与 quota 互不
+// 耦合——日闸关闭(quota 缺席)时 tier 仍可单独在场。
+func TestResyncResultTierOmitEmpty(t *testing.T) {
+	without, err := json.Marshal(ResyncResult{
+		V: Version, Kind: KindResyncResult, MsgID: "m", TS: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(without), `"tier"`) {
+		t.Fatalf("empty tier 不得出现在载荷: %s", without)
+	}
+	for _, tier := range []string{"free", "pro"} {
+		gateOff, err := json.Marshal(ResyncResult{
+			V: Version, Kind: KindResyncResult, MsgID: "m", TS: 1, Tier: tier,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(gateOff), `"tier":"`+tier+`"`) {
+			t.Fatalf("载荷缺 tier=%s: %s", tier, gateOff)
+		}
+		if strings.Contains(string(gateOff), `"quota"`) {
+			t.Fatalf("日闸关闭时 quota 应缺席: %s", gateOff)
+		}
+	}
+}
